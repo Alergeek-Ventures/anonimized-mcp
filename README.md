@@ -57,7 +57,9 @@ and `EXPLAIN` refuses aliases, since a plan prints bound values.
    appear, in any letter case and also by name stem, so a name found once
    stays masked in declined forms elsewhere.
 4. Columns and JSON keys named like credentials are withheld as `[secret]`;
-   dates in columns named like birth dates are aliased. The rules follow
+   dates in columns named like birth dates are aliased, and every text in
+   columns named like a person's name part (`surname`, `last_name`,
+   `nazwisko`) is aliased whole as a name. The rules follow
    where a result column comes from in the statement, so `min(birth_date)`,
    `coalesce(token, '')` or `AS x` keep them, and apply per field to whole
    rows (`SELECT u FROM users u`).

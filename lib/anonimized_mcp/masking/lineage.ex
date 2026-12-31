@@ -244,7 +244,7 @@ defmodule AnonimizedMcp.Masking.Lineage do
   end
 
   defp names(%PgQuery.A_Const{val: {:sval, %PgQuery.String{sval: value}}}, _relations, acc) do
-    if String.match?(value, ~r/^[A-Za-z_][A-Za-z0-9_]*$/), do: put(acc, value), else: acc
+    if String.match?(value, ~r/^[\p{L}_][\p{L}\p{N}_]*$/u), do: put(acc, value), else: acc
   end
 
   # A subquery inside an expression contributes what it selects, not what

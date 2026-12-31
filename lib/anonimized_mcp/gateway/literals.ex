@@ -9,9 +9,12 @@ defmodule AnonimizedMcp.Gateway.Literals do
 
   alias AnonimizedMcp.Masking.Aliases
 
-  @doc "Returns the rewritten SQL and its parameters."
+  @doc """
+  Returns the rewritten SQL, its parameters, and the `{value, alias}`
+  pairs substituted in this statement, for masking this result only.
+  """
   @spec substitute(String.t(), String.t()) ::
-          {:ok, String.t(), [String.t()]} | {:error, String.t()}
+          {:ok, String.t(), [String.t()], [{String.t(), String.t()}]} | {:error, String.t()}
   def substitute(sql, source) do
     {:ok, %{tokens: tokens}} = PgQuery.scan(sql)
 
@@ -24,10 +27,12 @@ defmodule AnonimizedMcp.Gateway.Literals do
       |> Enum.filter(fn {_, text} ->
         String.starts_with?(text, "'") and Regex.match?(Aliases.pattern(), text)
       end)
-      |> Enum.reduce_while({[], []}, fn {token, text}, {replacements, params} ->
+      |> Enum.reduce_while({[], [], []}, fn {token, text}, {replacements, params, locals} ->
         case resolve(text, source) do
-          {:ok, value} ->
-            {:cont, {[{token, "$#{length(params) + 1}"} | replacements], params ++ [value]}}
+          {:ok, value, pairs} ->
+            {:cont,
+             {[{token, "$#{length(params) + 1}"} | replacements], params ++ [value],
+              locals ++ pairs}}
 
           {:error, _} = error ->
             {:halt, error}
@@ -35,7 +40,7 @@ defmodule AnonimizedMcp.Gateway.Literals do
       end)
       |> case do
         {:error, message} -> {:error, message}
-        {replacements, params} -> {:ok, splice(sql, replacements), params}
+        {replacements, params, locals} -> {:ok, splice(sql, replacements), params, locals}
       end
     end
   end
@@ -45,11 +50,11 @@ defmodule AnonimizedMcp.Gateway.Literals do
 
     Aliases.pattern()
     |> Regex.split(content, include_captures: true)
-    |> Enum.reduce_while({:ok, ""}, fn part, {:ok, acc} ->
+    |> Enum.reduce_while({:ok, "", []}, fn part, {:ok, acc, pairs} ->
       if Regex.match?(Aliases.pattern(), part) do
         case Aliases.lookup(source, part) do
           {:ok, %{canonical: value}} ->
-            {:cont, {:ok, acc <> value}}
+            {:cont, {:ok, acc <> value, [{value, part} | pairs]}}
 
           :error ->
             {:halt,
@@ -57,9 +62,13 @@ defmodule AnonimizedMcp.Gateway.Literals do
               "Unknown alias #{part}. Aliases come from earlier responses of this source."}}
         end
       else
-        {:cont, {:ok, acc <> part}}
+        {:cont, {:ok, acc <> part, pairs}}
       end
     end)
+    |> case do
+      {:ok, value, pairs} -> {:ok, value, Enum.reverse(pairs)}
+      error -> error
+    end
   end
 
   # Replacements are ordered last-first, so earlier byte offsets stay valid.
