@@ -14,12 +14,25 @@ defmodule AnonimizedMcp.Masking do
   JSON keys named like credentials are withheld, and dates in columns named
   like birth dates are aliased. In columns named like account numbers any
   long digit run is aliased, valid checksum or not, and in columns named
-  like addresses so is every street line. With the statement's lineage the
-  credential and birth-date rules also cover columns derived from such
-  columns under another label (`min(birth_date)`, `coalesce(otp_secret, '')`,
-  `birth_date AS dob`): their text is withheld, their dates aliased, and
-  their numbers, booleans and other dates kept, since counts and checks are
-  what debugging needs.
+  like addresses so is every street line. Every non-blank text containing
+  a letter, in columns, composite fields and JSON values named like a
+  person's name part
+  (`surname`, `last_name`, `firstName`, `nazwisko`) is aliased whole as a
+  name, whatever the model thinks; the alias is the same one the model
+  would give the value in other text. A name-column value becomes a known
+  value only when it has the shape of a name (a few capitalised words, no
+  placeholders); any other value — a placeholder or a whole sentence the
+  lineage pulled in — is aliased in its own cell alone and never masks
+  ordinary words elsewhere. Credentials still win over the name rule,
+  and values an agent named by alias in this statement are matched again
+  in this result only.
+  With the statement's lineage the credential and birth-date rules also
+  cover columns derived from such columns under another label
+  (`min(birth_date)`, `coalesce(otp_secret, '')`, `birth_date AS dob`):
+  their text is withheld, their dates aliased, and their numbers, booleans
+  and other dates kept, since counts and checks are what debugging needs.
+  The name, account and address rules follow lineage the same way, but a
+  lineage that could not be traced never makes a column a name column.
   """
 
   alias AnonimizedMcp.Masking.{Aliases, FirstNames, Lineage, Ner, Patterns}
@@ -29,6 +42,21 @@ defmodule AnonimizedMcp.Masking do
   @birth_name ~r/birth/
   @account_name ~r/iban|bban|nrb|account_number|account_no|bank_account|rachun/
   @address_name ~r/(?<!email_)(?<!ip_)(?<!mac_)address|street|adres|ulica/
+  # A person's name part, as a whole word on the right. The distinctive
+  # forms (surname, the two-word names, nazwisko) need no boundary on
+  # either side: lineage lower-cases camelCase (`familyNameNormalized`
+  # arrives as `familynamenormalized`), so a glued prefix or suffix is
+  # fine; plurals count too, and `surnames_count` matching is harmless
+  # because numbers are never aliased by the name rule.
+  # `imie`/`imię`/`imiona`/`fname`/`lname` keep both boundaries
+  # (`imiennik` stays out), and plain `name` is left out: it also holds
+  # file, company and user names.
+  @name_name ~r/(?:(?<![\p{L}\p{N}])(?:imiona|imię|imie|fname|lname)(?![\p{L}\p{N}])|(?:surnames?|last_?names?|first_?names?|given_?names?|family_?names?|middle_?names?|maiden_?names?|nazwisk(?:a|o)))/u
+
+  # Words that may start a name without a capital, and placeholder words
+  # that keep a name-column value from becoming a known value.
+  @particles ~w(van von der den de la da di del al el bin ibn ter ten dei della dos das zu zum zur)
+  @placeholders ~w(test brak n/a na - x none unknown null nieznane nieznany nieznana nie podano dane danych)
 
   # In account columns any long digit run is an account number, also one
   # whose checksum fails because of a typo or an extraction error.
@@ -54,7 +82,9 @@ defmodule AnonimizedMcp.Masking do
 
   # One alternation of every known name outgrows PCRE's pattern size limit
   # at a few thousand names, so name regexes are compiled in chunks.
+  # Stems are almost whole words, so their chunks are smaller.
   @chunk 500
+  @stem_chunk 100
 
   # Short names (Kot, Ewa) only match with Polish case endings, as whole
   # words, and only for names of people, so common words they prefix stay.
@@ -69,8 +99,10 @@ defmodule AnonimizedMcp.Masking do
   @doc """
   Masks `rows`; `names` are the column names and `types` the Postgrex result
   types. Options: `:lineage`, the names each column may derive from
-  (`Lineage.columns/2`), and `:fields`, the field tree of each column
-  (`Composites.fields/3`), for composite values.
+  (`Lineage.columns/2`); `:fields`, the field tree of each column
+  (`Composites.fields/3`), for composite values; and `:local_values`, the
+  `{value, alias}` pairs an agent named by alias in this statement, matched
+  again in this result only (short name cells of the result join them).
   """
   @spec mask(String.t(), [String.t()], list(), [list()], keyword()) :: [list()]
   def mask(source, names, types, rows, opts \\ []) do
@@ -79,14 +111,31 @@ defmodule AnonimizedMcp.Masking do
     kinds = Enum.zip_with([names, types, lineage, fields], &column_kind/1)
     rows = Enum.map(rows, fn row -> Enum.zip_with(row, kinds, &cell(source, &1, &2)) end)
 
+    # Name cells are registered (cell-only unless name-shaped) before the
+    # masker reads the known values, so a surname the model misses is
+    # still masked in the other columns of this same result.
+    Enum.each(rows, fn row -> Enum.each(row, &register_name_cells(source, &1)) end)
+
+    local_values =
+      Keyword.get(opts, :local_values, []) ++
+        Enum.flat_map(rows, &local_name_cells(source, &1))
+
     texts = rows |> Enum.flat_map(fn row -> Enum.flat_map(row, &texts/1) end) |> Enum.uniq()
-    masker = masker(source, texts)
+    masker = masker(source, texts, local_values)
     Enum.map(rows, fn row -> Enum.map(row, &apply_masker(masker, &1)) end)
   end
 
-  @doc "Masks one piece of free text, such as a database error message."
-  @spec scrub(String.t(), String.t()) :: String.t()
-  def scrub(source, text), do: source |> masker([text]) |> apply_masker({:text, text})
+  @doc """
+  Masks one piece of free text, such as a database error message. Option
+  `:local_values` holds `{value, alias}` pairs bound in the statement the
+  error came from, whose values the message may quote.
+  """
+  @spec scrub(String.t(), String.t(), keyword()) :: String.t()
+  def scrub(source, text, opts \\ []),
+    do:
+      source
+      |> masker([text], Keyword.get(opts, :local_values, []))
+      |> apply_masker({:text, text})
 
   # A column whose lineage is unknown may hide a credential or a birth date;
   # the account and address rules only follow lineage that names them.
@@ -97,7 +146,7 @@ defmodule AnonimizedMcp.Masking do
           do: rule
 
     aliased =
-      for {rule, regex} <- [account: @account_name, address: @address_name],
+      for {rule, regex} <- [account: @account_name, address: @address_name, name: @name_name],
           named?(regex, name) or
             Enum.any?(lineage, &(&1 != Lineage.unknown() and named?(regex, &1))),
           do: rule
@@ -180,8 +229,16 @@ defmodule AnonimizedMcp.Masking do
   defp leaf(%{} = map) when not is_struct(map) do
     {:map,
      Enum.map(map, fn
-       {key, nil} -> {text(key), nil}
-       {key, value} -> {text(key), if(named?(@secret_name, key), do: @secret, else: leaf(value))}
+       {key, nil} ->
+         {text(key), nil}
+
+       {key, value} ->
+         cond do
+           named?(@secret_name, key) -> {text(key), @secret}
+           named?(@birth_name, key) -> {text(key), leaf(value)}
+           named?(@name_name, key) -> {text(key), value |> leaf() |> name_value()}
+           true -> {text(key), leaf(value)}
+         end
      end)}
   end
 
@@ -210,6 +267,58 @@ defmodule AnonimizedMcp.Masking do
   defp leaf(%_{} = value), do: text(string(value))
   defp leaf(value), do: value
 
+  # A name-shaped key of a map the name rule covers (a surname column
+  # holding json_object_agg output) is aliased like a name value.
+  defp name_key({kind, key} = leaf) when kind in [:text, :lexeme] and is_binary(key) do
+    if(name_shaped?(key), do: {:alias, "NAME", key}, else: leaf)
+  end
+
+  defp name_key(leaf), do: leaf
+
+  # The value under a name-named JSON key is a name whole, strings nested
+  # in it included; blanks, no-letter texts (numbers or dates arriving as
+  # text), numbers, booleans, dates and uuids stay on the normal path.
+  # A value the patterns recognise as a secret is withheld instead.
+  defp name_value({kind, text}) when kind in [:text, :lexeme] and is_binary(text) do
+    cond do
+      String.trim(text) == "" or record_shaped?(text) or
+          not Regex.match?(~r/\p{L}/u, text) ->
+        {kind, text}
+
+      byte_size(String.trim(text)) > 4096 ->
+        @secret
+
+      secret_shaped?(text) ->
+        @secret
+
+      true ->
+        {:alias, "NAME", text}
+    end
+  end
+
+  defp name_value({:map, pairs}),
+    do: {:map, Enum.map(pairs, fn {key, value} -> {name_key(key), name_value(value)} end)}
+
+  defp name_value(list) when is_list(list), do: Enum.map(list, &name_value/1)
+  defp name_value(value), do: value
+
+  # Bounded: the patterns are not meant for cell-sized dumps, and a
+  # credential shape is never that long.
+  defp secret_shaped?(text) do
+    trimmed = String.trim(text)
+    byte_size(trimmed) <= 4096 and Enum.any?(Patterns.spans(trimmed), &(elem(&1, 2) == :secret))
+  end
+
+  # Uuids and timestamps stay readable also as text, as in plain columns.
+  defp record_shaped?(text) do
+    trimmed = String.trim(text)
+
+    case Regex.run(@record_id, trimmed) do
+      [found] -> byte_size(found) == byte_size(trimmed)
+      _other -> false
+    end
+  end
+
   defp text(value) when is_binary(value) do
     if String.valid?(value), do: {:text, value}, else: "<#{byte_size(value)} bytes>"
   end
@@ -231,13 +340,26 @@ defmodule AnonimizedMcp.Masking do
   defp apply_rules(list, source, rules) when is_list(list),
     do: Enum.map(list, &apply_rules(&1, source, rules))
 
-  defp apply_rules({:map, pairs}, source, rules),
-    do: {:map, Enum.map(pairs, fn {key, value} -> {key, apply_rules(value, source, rules)} end)}
+  defp apply_rules({:map, pairs}, source, rules) do
+    {:map,
+     Enum.map(pairs, fn {key, value} ->
+       key = if(:name in rules and :birthdate not in rules, do: name_key(key), else: key)
+       {key, apply_rules(value, source, rules)}
+     end)}
+  end
+
+  # A secret rule beats a name alias already built inside the same value
+  # (a credential column holding JSON with a surname key).
+  defp apply_rules({:alias, "NAME", _value} = alias, _source, rules) do
+    if(:secret in rules, do: @secret, else: alias)
+  end
 
   defp apply_rules({kind, value} = leaf, source, rules) when kind in [:text, :lexeme, :number] do
     cond do
       :secret in rules -> @secret
       kind == :text -> rules_text(source, value, rules)
+      kind == :lexeme and :birthdate in rules -> leaf
+      kind == :lexeme and :name in rules -> name_value(leaf)
       kind == :number and :account in rules -> {:alias, "IBAN", Integer.to_string(value)}
       true -> leaf
     end
@@ -249,7 +371,22 @@ defmodule AnonimizedMcp.Masking do
 
   defp apply_rules(value, _source, _rules), do: value
 
+  # Credentials are handled before this point; birth dates win over the
+  # name rule, which wins over the account and address rules.
   defp rules_text(source, text, rules) do
+    if :name in rules and :birthdate not in rules do
+      # A text the name rule leaves alone (no letter, a record id) still
+      # goes through the account and address rules of the column.
+      case name_value({:text, text}) do
+        {:text, ^text} -> other_rules_text(source, text, rules)
+        named -> named
+      end
+    else
+      other_rules_text(source, text, rules)
+    end
+  end
+
+  defp other_rules_text(source, text, rules) do
     text = if :account in rules, do: account_text(source, text), else: text
     text = if :address in rules, do: alias_all(source, text, @street, "ADDRESS"), else: text
     if :birthdate in rules, do: birth_text(source, text), else: {:text, text}
@@ -275,6 +412,61 @@ defmodule AnonimizedMcp.Masking do
   defp named?(regex, name),
     do: Regex.match?(regex, name |> to_string() |> Macro.underscore() |> String.downcase())
 
+  defp register_name_cells(source, {:alias, "NAME", value}),
+    do: Aliases.alias_for_cell(source, "NAME", value, name_shaped?(value))
+
+  defp register_name_cells(source, {:map, pairs}) do
+    Enum.each(pairs, fn {key, value} ->
+      register_name_cells(source, key)
+      register_name_cells(source, value)
+    end)
+  end
+
+  defp register_name_cells(source, list) when is_list(list),
+    do: Enum.each(list, &register_name_cells(source, &1))
+
+  defp register_name_cells(_source, _leaf), do: :ok
+
+  # Name-shaped name cells also hold for this result only, so even a
+  # two-letter surname (`NG`) is replaced in the other columns here,
+  # though it matches no known-value rule (`known_matchers/1`).
+  # A one-letter cell is masked in its own cell only; values substituted
+  # for aliases (`:local_values`) stay local at any length.
+  defp local_name_cells(source, {:alias, "NAME", value}) do
+    if name_shaped?(value) and String.length(String.trim(value)) > 1 do
+      [{String.trim(value), Aliases.alias_for_cell(source, "NAME", value, true)}]
+    else
+      []
+    end
+  end
+
+  defp local_name_cells(source, {:map, pairs}),
+    do:
+      Enum.flat_map(pairs, fn {key, value} ->
+        local_name_cells(source, key) ++ local_name_cells(source, value)
+      end)
+
+  defp local_name_cells(source, list) when is_list(list),
+    do: Enum.flat_map(list, &local_name_cells(source, &1))
+
+  defp local_name_cells(_source, _leaf), do: []
+
+  # The shape of a name: one to four words of letters, marks, apostrophes,
+  # hyphens and dots, each starting with a capital except particles, and no
+  # placeholder word. Anything else from a name column (a sentence pulled
+  # in by lineage, a placeholder) stays a cell-only alias.
+  defp name_shaped?(value) do
+    trimmed = String.trim(value)
+    words = String.split(trimmed, ~r/[\s-]+/u, trim: true)
+
+    trimmed != "" and byte_size(trimmed) <= 100 and length(words) in 1..4 and
+      Regex.match?(~r/^[\p{L}\p{M}'’.\s-]+$/u, trimmed) and
+      Enum.all?(words, fn word ->
+        String.match?(word, ~r/^\p{Lu}/u) or String.downcase(word) in @particles
+      end) and
+      Enum.all?(words, fn word -> String.downcase(word) not in @placeholders end)
+  end
+
   defp texts({:text, text}), do: [text]
   defp texts({:lexeme, word}), do: [word]
   defp texts({:number, number}), do: [Integer.to_string(number)]
@@ -288,7 +480,7 @@ defmodule AnonimizedMcp.Masking do
   # Detects every text once, registers the aliases, then builds the
   # replacement of each text from what was detected plus the values already
   # known in this source.
-  defp masker(source, texts) do
+  defp masker(source, texts, local_values) do
     detected = texts |> Enum.zip(spans(texts)) |> Map.new()
 
     for {text, spans} <- detected,
@@ -298,7 +490,79 @@ defmodule AnonimizedMcp.Masking do
 
     source
     |> Aliases.cached(:masker, &known_matchers/1)
-    |> Map.merge(%{source: source, detected: detected})
+    |> Map.merge(%{source: source, detected: detected, local: local_matchers(local_values)})
+  end
+
+  # Values that hold for this result only (see `:local_values` in `mask/5`):
+  # under four characters they match exactly and case-sensitively, longer
+  # ones in any case, always as whole words, at any length.
+  defp local_matchers(pairs) do
+    pairs =
+      pairs
+      |> Enum.filter(fn {value, _alias} -> is_binary(value) and String.trim(value) != "" end)
+      |> Enum.map(fn {value, alias} -> {String.trim(value), alias} end)
+      |> Enum.uniq()
+
+    short = for {value, alias} <- pairs, String.length(value) < 4, do: {value, alias}
+    long = for {value, alias} <- pairs, String.length(value) >= 4, do: {value, alias}
+
+    %{
+      short: Map.new(short),
+      short_pattern: pattern(Map.keys(Map.new(short))),
+      long: Enum.group_by(long, fn {value, _alias} -> String.downcase(value) end),
+      long_pattern: pattern(Enum.map(long, fn {value, _alias} -> String.downcase(value) end)),
+      long_cased_pattern: pattern(Enum.map(long, &elem(&1, 0)))
+    }
+  end
+
+  # Among values differing only by case, the exact spelling wins.
+  defp pick_local_alias(candidates, found) do
+    case List.keyfind(candidates, found, 0) do
+      {_, alias} -> alias
+      nil -> candidates |> hd() |> elem(1)
+    end
+  end
+
+  defp pattern([]), do: nil
+  defp pattern(keys), do: :binary.compile_pattern(Enum.uniq(keys))
+
+  defp local_spans(%{local: %{short_pattern: nil, long_pattern: nil}}, _text), do: []
+
+  defp local_spans(%{local: local}, text) do
+    short =
+      if local.short_pattern do
+        for {start, len} <- :binary.matches(text, local.short_pattern),
+            found = binary_part(text, start, len),
+            bounded?(text, start, len),
+            do: {start, len, {:alias, Map.fetch!(local.short, found)}}
+      else
+        []
+      end
+
+    long =
+      if local.long_pattern do
+        folded = String.downcase(text)
+
+        if byte_size(folded) == byte_size(text) do
+          for {start, len} <- :binary.matches(folded, local.long_pattern),
+              key = binary_part(folded, start, len),
+              found = binary_part(text, start, len),
+              String.downcase(found) == key,
+              bounded?(text, start, len),
+              do: {start, len, {:alias, pick_local_alias(Map.fetch!(local.long, key), found)}}
+        else
+          for {start, len} <- :binary.matches(text, local.long_cased_pattern),
+              found = binary_part(text, start, len),
+              bounded?(text, start, len),
+              do:
+                {start, len,
+                 {:alias, pick_local_alias(Map.fetch!(local.long, String.downcase(found)), found)}}
+        end
+      else
+        []
+      end
+
+    short ++ long
   end
 
   defp known_matchers(known) do
@@ -321,6 +585,7 @@ defmodule AnonimizedMcp.Masking do
       for {canonical, _, type} <- known,
           type in ["NAME", "COMPANY"],
           word <- String.split(canonical, ~r/[\s,.]+/u),
+          byte_size(word) <= 64,
           uniq: true,
           do: {word, type}
 
@@ -344,7 +609,7 @@ defmodule AnonimizedMcp.Masking do
       matcher: if(folded != %{}, do: :binary.compile_pattern(Map.keys(folded))),
       cased_matcher: if(exact != [], do: :binary.compile_pattern(Map.keys(Map.new(exact)))),
       stem_set: MapSet.new(stems),
-      stems: stems |> Enum.map(&Regex.escape/1) |> chunks("\\w*"),
+      stems: stems |> Enum.map(&Regex.escape/1) |> chunks("\\w*", @stem_chunk),
       short: chunks(short, "\\b")
     }
   end
@@ -365,9 +630,9 @@ defmodule AnonimizedMcp.Masking do
     IO.iodata_to_binary([Regex.escape(stem), "(?:", Enum.join(endings, "|"), ")" | softened])
   end
 
-  defp chunks(alternatives, suffix) do
+  defp chunks(alternatives, suffix, chunk_size \\ @chunk) do
     alternatives
-    |> Enum.chunk_every(@chunk)
+    |> Enum.chunk_every(chunk_size)
     |> Enum.map(&Regex.compile!("\\b(?:#{Enum.join(&1, "|")})#{suffix}", "iu"))
   end
 
@@ -488,6 +753,9 @@ defmodule AnonimizedMcp.Masking do
   # Postgres lower-cases lexemes, so known values match them in any case.
   defp apply_masker(masker, {:lexeme, word}), do: replace(masker, word, true)
 
+  defp apply_masker(masker, {:alias, "NAME", value}),
+    do: Aliases.alias_for_cell(masker.source, "NAME", value, name_shaped?(value))
+
   defp apply_masker(masker, {:alias, type, value}),
     do: Aliases.alias_for(masker.source, type, value)
 
@@ -512,8 +780,15 @@ defmodule AnonimizedMcp.Masking do
   defp apply_masker(_masker, value), do: value
 
   defp replace(masker, text, any_case?) do
-    (Map.fetch!(masker.detected, text) ++
-       outside_technical(text, known_spans(masker, text, any_case?)))
+    known =
+      masker
+      |> known_spans(text, any_case?)
+      |> then(&outside_technical(text, &1))
+      |> reject_alias_overlaps(masker.source, text)
+
+    detected = Map.fetch!(masker.detected, text) ++ known
+
+    (drop_local_spans(local_spans(masker, text), detected, masker.source, text) ++ detected)
     |> non_overlapping()
     |> Enum.sort(:desc)
     |> Enum.reduce(text, fn {start, len, type}, acc ->
@@ -526,6 +801,43 @@ defmodule AnonimizedMcp.Masking do
 
       binary_part(acc, 0, start) <>
         replacement <> binary_part(acc, start + len, byte_size(acc) - start - len)
+    end)
+  end
+
+  # A local span loses to a wider detected or known span overlapping it,
+  # and to any `:secret` span it overlaps; a local match inside an alias
+  # token is dropped whole, so `IBAN_...` keeps its prefix.
+  # Known values match inside alias tokens too (`IBAN` inside
+  # `IBAN_...`), so their spans there are dropped as well.
+  defp reject_alias_overlaps(spans, source, text) do
+    aliases = alias_spans(source, text)
+
+    Enum.reject(spans, fn {start, len, _} ->
+      Enum.any?(aliases, fn {s, l} -> start < s + l and s < start + len end)
+    end)
+  end
+
+  # Only tokens issued in this source: raw text can have the same shape
+  # (`KOWALSKI_umowapdf`).
+  defp alias_spans(source, text) do
+    for [{start, len}] <- Regex.scan(Aliases.pattern(), text, return: :index),
+        match?({:ok, _}, Aliases.lookup(source, binary_part(text, start, len))),
+        do: {start, len}
+  end
+
+  defp drop_local_spans(locals, detected, source, text) do
+    aliases = alias_spans(source, text)
+
+    Enum.reject(locals, fn {start, len, _} ->
+      in_alias? =
+        Enum.any?(aliases, fn {s, l} -> start < s + l and s < start + len end)
+
+      overlaps_wider? =
+        Enum.any?(detected, fn {s, l, type} ->
+          (type == :secret or l > len) and start < s + l and s < start + len
+        end)
+
+      in_alias? or overlaps_wider?
     end)
   end
 

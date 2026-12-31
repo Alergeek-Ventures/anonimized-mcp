@@ -467,4 +467,521 @@ defmodule AnonimizedMcp.MaskingTest do
     assert [{email, "owner"}, {"invoice_id", 42}] = Enum.sort_by(prefs, &elem(&1, 0))
     assert email =~ ~r/^EMAIL_/
   end
+
+  test "aliases every text in name columns, whole and whatever the model thinks" do
+    for {column, value} <- [
+          {"surname", "Ng"},
+          {"surname", "Bąk"},
+          {"last_name", "Kowalska-Zielińska"},
+          {"contact_lastName", "van der Berg"},
+          {"surname_normalized", "O'Neill"},
+          {"maiden_name", "Łukasiewicz"},
+          {"surname", "kowalska"},
+          {"surname", "KOWALSKA"},
+          {"nazwisko", "De La Cruz"},
+          {"imię", "José"},
+          {"imiona", "Anna Maria"},
+          {"given_names", "Anna Maria"},
+          {"first_name", "Jean-Luc"},
+          {"surnames", "kowalska"},
+          {"last_names", "kowalska"},
+          {"first_names", "annazzz"},
+          {"nazwiska", "kowalska"},
+          {"fname", "annazzz"},
+          {"lname", "kowalska"}
+        ] do
+      source = "names-#{System.unique_integer([:positive])}"
+      assert [[masked]] = Masking.mask(source, [column], [@text], [[value]])
+      assert masked =~ @alias, "#{column} / #{value}"
+    end
+  end
+
+  test "does not alias texts in columns that are not name parts" do
+    for column <- ["name", "full_name", "company_name", "imiennik"] do
+      source = "non-names-#{System.unique_integer([:positive])}"
+      assert [[value]] = Masking.mask(source, [column], [@text], [["nieznane"]])
+      assert value == "nieznane", column
+    end
+
+    # Plural name columns are covered, but a count in one stays a number.
+    assert [[42]] =
+             Masking.mask("non-names-count", ["surnames_count"], [@text], [[42]])
+  end
+
+  test "keeps blanks, nil, numbers, booleans, dates and uuids in name columns" do
+    uuid = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
+
+    assert [[nil], [""], ["   "], [42], [true], [date], [^uuid]] =
+             Masking.mask(
+               "name-scalars",
+               ["surname"],
+               [@text],
+               [[nil], [""], ["   "], [42], [true], [~D[2026-01-01]], [uuid]]
+             )
+
+    assert date == ~D[2026-01-01]
+
+    dumped = Ecto.UUID.dump!(uuid)
+
+    assert [[^uuid]] =
+             Masking.mask("name-uuid", ["surname"], [{Postgrex.Extensions.UUID, nil}], [[dumped]])
+  end
+
+  test "lets credential and birth-date columns win over the name rule" do
+    assert [["[secret]"]] = mask(["surname_token"], [["Kowalska"]])
+    assert [[birth]] = mask(["birth_surname"], [["Kowalska"]])
+    assert birth =~ ~r/^BIRTHDATE_[a-z2-7]{8}$/
+  end
+
+  test "gives a name column value the alias the model gives it in fresh free text" do
+    source = "name-alias-#{System.unique_integer([:positive])}"
+
+    # The free text is masked first, before the surname column is ever
+    # seen, so the alias compared here comes from the model alone.
+    assert [[note]] = Masking.mask(source, ["note"], [@text], [["Kontakt: Kowalska, pilne"]])
+    assert [_, from_text] = Regex.run(~r/^Kontakt: (NAME_[a-z2-7]{8}), pilne$/, note)
+
+    assert [[cell]] = Masking.mask(source, ["surname"], [@text], [["Kowalska"]])
+    assert cell == from_text
+  end
+
+  test "aliases names in arrays, JSON values and composites" do
+    assert [[array]] =
+             Masking.mask("name-array", ["surname"], [@text], [
+               [["Ng", nil, "", 42, "Bąk"]]
+             ])
+
+    assert [first, nil, "", 42, second] = array
+    assert first =~ @alias and second =~ @alias
+
+    assert [[prefs]] =
+             Masking.mask(
+               "name-json",
+               ["prefs"],
+               [@json],
+               [
+                 [
+                   %{
+                     "surname" => "Kowalski",
+                     "surname_map" => %{"raw" => "Nowak", "n" => 3},
+                     "nested" => %{
+                       "last_name" => ["Wiśniewska", 7, nil, ""],
+                       "first_name" => %{"value" => "Jan"}
+                     },
+                     "name" => "nieznane"
+                   }
+                 ]
+               ]
+             )
+
+    assert prefs["surname"] =~ @alias
+    assert prefs["surname_map"] == %{"raw" => prefs["surname_map"]["raw"], "n" => 3}
+    assert prefs["surname_map"]["raw"] =~ @alias
+    assert [nested_alias, 7, nil, ""] = prefs["nested"]["last_name"]
+    assert nested_alias =~ @alias
+    assert prefs["nested"]["first_name"]["value"] =~ @alias
+    assert prefs["name"] == "nieznane"
+
+    assert [[record]] =
+             Masking.mask(
+               "name-composite",
+               ["person"],
+               [@text],
+               [[{"Kowalska", "zwykły tekst", {"Jan", 5}}]],
+               fields: [
+                 {:record,
+                  [
+                    {"surname", nil},
+                    {"note_text", nil},
+                    {"person", {:record, [{"first_name", nil}, {"age", nil}]}}
+                  ]}
+               ]
+             )
+
+    assert [surname, "zwykły tekst", [first_name, 5]] = record
+    assert surname =~ @alias and first_name =~ @alias
+  end
+
+  test "follows lineage to aliases, functions and JSON keys, but not unknown lineage" do
+    assert [[alias1, alias2, alias3]] =
+             mask_query(
+               "SELECT surname AS s, upper(last_name) AS u, data->>'surname' AS x FROM people",
+               ["s", "u", "x"],
+               [["Kowalska", "NOWAK", "Wiśniewska"]]
+             )
+
+    for aliased <- [alias1, alias2, alias3], do: assert(aliased =~ @alias)
+
+    assert [["[secret]"]] =
+             mask_query("SELECT n FROM people AS p(n)", ["n"], [["Kowalska"]])
+  end
+
+  test "aliases junk in the name cell without masking ordinary words elsewhere" do
+    source = "junk-names-#{System.unique_integer([:positive])}"
+
+    assert [[test_cell, brak_cell, test_note, brak_note]] =
+             Masking.mask(
+               source,
+               ["surname", "surname", "note", "note"],
+               List.duplicate(@text, 4),
+               [
+                 ["test", "brak", "test", "to jest brak danych"]
+               ]
+             )
+
+    assert test_cell =~ @alias and brak_cell =~ @alias
+    assert test_note == "test"
+    assert brak_note == "to jest brak danych"
+
+    assert [[later_test, later_brak]] =
+             Masking.mask(source, ["note", "note"], [@text, @text], [["test", "brak"]])
+
+    assert later_test == "test" and later_brak == "brak"
+  end
+
+  test "still finds a real capitalised surname elsewhere after the name column" do
+    source = "real-surname-#{System.unique_integer([:positive])}"
+    assert [[_cell]] = Masking.mask(source, ["surname"], [@text], [["Kowalska"]])
+
+    assert [[note]] = Masking.mask(source, ["note"], [@text], [["Rozmowa z Kowalską"]])
+    assert note =~ ~r/^Rozmowa z NAME_[a-z2-7]{8}$/
+  end
+
+  test "masks a name-shaped surname in other columns of the same result" do
+    source = "same-result-#{System.unique_integer([:positive])}"
+
+    assert [[cell, note]] =
+             Masking.mask(source, ["surname", "note"], [@text, @text], [
+               ["Kowalska", "Umowa z Kowalską"]
+             ])
+
+    assert cell =~ @alias
+    assert note =~ ~r/^Umowa z NAME_[a-z2-7]{8}$/
+  end
+
+  test "does not spread sentences or ordinary words pulled into name columns" do
+    source = "no-spread-#{System.unique_integer([:positive])}"
+
+    mask_lineage = fn column, lineage, value ->
+      [[masked]] =
+        Masking.mask(source, [column], [@text], [[value]], lineage: [lineage])
+
+      masked
+    end
+
+    # A sentence built from a surname and a note, a CASE label, and
+    # placeholder phrases: all aliased whole in their own cell...
+    assert mask_lineage.("x", ["last_name", "note"], "Kowalska: uwaga, pilne") =~ @alias
+    assert mask_lineage.("x", ["surname"], "present") =~ @alias
+    assert mask_lineage.("surname", [], "Nie podano") =~ @alias
+    assert mask_lineage.("surname", [], "do uzupełnienia") =~ @alias
+    assert mask_lineage.("surname", [], "Podano") =~ @alias
+    assert mask_lineage.("surname", [], "Dane") =~ @alias
+
+    # ...but their ordinary words stay readable in later queries.
+    assert Masking.mask(source, ["note"], [@text], [
+             ["present"],
+             ["podano"],
+             ["uwaga"],
+             ["pilne"],
+             ["uzupełnienia"],
+             ["dane"]
+           ]) ==
+             [["present"], ["podano"], ["uwaga"], ["pilne"], ["uzupełnienia"], ["dane"]]
+  end
+
+  test "keeps a non-name-shaped alias resolvable until it is registered as known" do
+    source = "upgrade-#{System.unique_integer([:positive])}"
+
+    assert [[cell]] = Masking.mask(source, ["surname"], [@text], [["missing"]])
+    assert cell =~ @alias
+    assert {:ok, %{canonical: "missing", known: false}} = Aliases.lookup(source, cell)
+    refute {"missing", cell, "NAME"} in Aliases.known(source)
+
+    assert [["missing"]] = Masking.mask(source, ["note"], [@text], [["missing"]])
+
+    # Registration the normal way (as the model does) promotes the same
+    # alias to known and invalidates the cached matchers.
+    assert Aliases.alias_for(source, "NAME", "missing") == cell
+    assert {"missing", cell, "NAME"} in Aliases.known(source)
+    assert {:ok, %{known: true}} = Aliases.lookup(source, cell)
+    assert [[cell]] == Masking.mask(source, ["note"], [@text], [["missing"]])
+  end
+
+  test "masks short name values local to this result in other columns" do
+    source = "local-ng-#{System.unique_integer([:positive])}"
+
+    assert [[cell, note]] =
+             Masking.mask(source, ["surname", "note"], [@text, @text], [["NG", "NG"]])
+
+    assert cell =~ @alias
+    assert note == cell
+  end
+
+  test "matches local values exactly, case-sensitively under four characters" do
+    token = "NAME_abc12345"
+    source = "local-case-#{System.unique_integer([:positive])}"
+    local = [local_values: [{"Ng", token}]]
+
+    assert [[^token]] = Masking.mask(source, ["x"], [@text], [["Ng"]], local)
+    assert [["NG"]] = Masking.mask(source, ["x"], [@text], [["NG"]], local)
+    assert [["xNg"]] = Masking.mask(source, ["x"], [@text], [["xNg"]], local)
+  end
+
+  test "matches local values of four or more characters in any case, whole words" do
+    token = "NAME_abc12345"
+    source = "local-long-#{System.unique_integer([:positive])}"
+    local = [local_values: [{"testing", token}]]
+
+    assert [[^token]] = Masking.mask(source, ["x"], [@text], [["TESTING"]], local)
+    assert [["atesting"]] = Masking.mask(source, ["x"], [@text], [["atesting"]], local)
+  end
+
+  test "follows camelCase lineage names and Polish JSON keys" do
+    assert [[family, contact, polish]] =
+             mask_query(
+               "SELECT \"familyName\" AS x, \"contactLastName\" AS y, data->>'imię' AS z FROM people",
+               ["x", "y", "z"],
+               [["kowalska", "nowak", "wisniewska"]]
+             )
+
+    for aliased <- [family, contact, polish], do: assert(aliased =~ @alias)
+  end
+
+  test "aliases name-shaped JSON keys in name columns" do
+    assert [[map]] =
+             Masking.mask("name-keys", ["surname"], [@json], [
+               [%{"Kowalską" => 1, "note" => 2}]
+             ])
+
+    assert [key, "note"] = Enum.sort(Map.keys(map))
+    assert key =~ @alias
+    assert map[key] == 1 and map["note"] == 2
+  end
+
+  test "lets secret rules win over name aliases in the same tree" do
+    assert [[map]] =
+             Masking.mask(
+               "secret-over-name",
+               ["x"],
+               [@json],
+               [[%{"surname" => "abc"}]],
+               lineage: [["otp_secret"]]
+             )
+
+    assert map == %{"surname" => "[secret]"}
+
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart"
+    assert [["[secret]"]] = mask(["surname"], [[jwt]])
+  end
+
+  test "does not let a very long name cell break later queries" do
+    source = "long-name-#{System.unique_integer([:positive])}"
+    long = String.duplicate("A", 70_000)
+
+    assert [[cell]] = Masking.mask(source, ["surname"], [@text], [[long]])
+    assert cell == "[secret]"
+    assert [["zwykły tekst"]] = Masking.mask(source, ["note"], [@text], [["zwykły tekst"]])
+  end
+
+  test "scrubs local values from error text" do
+    token = "NAME_abc12345"
+
+    assert Masking.scrub("scrub-local", "błąd przy ng!", local_values: [{"ng", token}]) ==
+             "błąd przy #{token}!"
+  end
+
+  test "leaves texts without letters in name columns to normal detection" do
+    assert [["-"]] = mask(["surname"], [["-"]])
+
+    assert [[pesel]] =
+             Masking.mask("no-letters", ["surname"], [@text], [[Decimal.new("44051401359")]])
+
+    assert pesel =~ ~r/^PESEL_[a-z2-7]{8}$/
+  end
+
+  test "a wider detection wins over a local surname inside it" do
+    source = "wider-iban-#{System.unique_integer([:positive])}"
+
+    assert [[cell, note]] =
+             Masking.mask(source, ["surname", "note"], [@text, @text], [
+               ["PL", "PL61109010140000071219812874"]
+             ])
+
+    assert cell =~ @alias
+    assert note =~ ~r/^IBAN_[a-z2-7]{8}$/
+    refute note =~ "6110901014"
+
+    jwt = "eyJabc.NG.signaturepart"
+
+    assert [[_cell, jwt_note]] =
+             Masking.mask(source, ["surname", "note"], [@text, @text], [["NG", jwt]])
+
+    assert jwt_note == "[secret]"
+  end
+
+  test "a wider e-mail detection wins over a local surname inside it" do
+    source = "wider-email-#{System.unique_integer([:positive])}"
+
+    assert [[_cell, note]] =
+             Masking.mask(source, ["surname", "note"], [@text, @text], [
+               ["Nowak", "nowak@example.com"]
+             ])
+
+    assert note =~ ~r/^EMAIL_[a-z2-7]{8}$/
+  end
+
+  test "leaves digit-only name cells to the account rule" do
+    assert [[masked]] =
+             Masking.mask(
+               "account-name-#{System.unique_integer([:positive])}",
+               [
+                 "surname_account_number"
+               ],
+               [@text],
+               [["1234567890123"]]
+             )
+
+    assert masked =~ ~r/^IBAN_[a-z2-7]{8}$/
+  end
+
+  test "follows a camelCase surname with a glued suffix" do
+    assert [[masked]] =
+             mask_query(~s(SELECT "surnameNormalized" AS x FROM people), ["x"], [["Kowalska"]])
+
+    assert masked =~ @alias
+  end
+
+  test "follows camelCase suffixes in JSON keys and column labels" do
+    assert [[family]] =
+             mask_query("SELECT data->>'familyNameNormalized' AS x FROM people", ["x"], [
+               ["Kowalska"]
+             ])
+
+    assert family =~ @alias
+
+    assert [[raw]] =
+             mask_query(~s(SELECT "lastNameRaw" AS x FROM people), ["x"], [["Nowak"]])
+
+    assert raw =~ @alias
+  end
+
+  test "an alias token after a Unicode letter is not an alias" do
+    assert Regex.match?(Aliases.pattern(), "NAME_abcdefgh")
+    assert Regex.match?(Aliases.pattern(), "see NAME_abcdefgh.")
+    refute Regex.match?(Aliases.pattern(), "ŁNAME_abcdefgh")
+  end
+
+  test "trims padding before the secret limit in name cells" do
+    source = "padded-secret-#{System.unique_integer([:positive])}"
+    jwt = "eyJabc123.def456.ghi789"
+    padded = String.duplicate(" ", 4096) <> jwt
+
+    assert [[masked]] = Masking.mask(source, ["surname"], [@text], [[padded]])
+    assert masked == "[secret]"
+    refute Enum.any?(Aliases.known(source), fn {canonical, _, _} -> canonical == jwt end)
+
+    long = String.duplicate("Kowalska ", 600)
+
+    assert [["[secret]"]] = Masking.mask(source, ["surname"], [@text], [[long]])
+  end
+
+  test "bounds name shapes and matcher words by bytes" do
+    source = "byte-limits-#{System.unique_integer([:positive])}"
+    marked = "A" <> String.duplicate("\u0301", 40_000)
+
+    assert [[masked]] = Masking.mask(source, ["surname"], [@text], [[marked]])
+    assert masked == "[secret]"
+    assert [["zwykły tekst"]] = Masking.mask(source, ["note"], [@text], [["zwykły tekst"]])
+  end
+
+  test "keeps compiling with a thousand 64-byte surnames in one source" do
+    source = "many-surnames-#{System.unique_integer([:positive])}"
+
+    encode = fn i ->
+      digits = Integer.digits(i, 26)
+      digits = List.duplicate(0, max(0, 3 - length(digits))) ++ digits
+      Enum.map_join(digits, fn digit -> <<digit + ?a>> end)
+    end
+
+    surnames = for i <- 1..1000, do: "Kowalsk" <> encode.(i) <> String.duplicate("z", 54)
+    assert Enum.all?(surnames, &(byte_size(&1) == 64))
+    assert length(Enum.uniq(surnames)) == 1000
+
+    assert [masked] =
+             Masking.mask(
+               source,
+               List.duplicate("surname", 1000),
+               List.duplicate(@text, 1000),
+               [surnames]
+             )
+
+    assert Enum.all?(masked, &(&1 =~ @alias))
+    assert length(Enum.uniq(masked)) == 1000
+
+    first = hd(surnames)
+
+    assert [[note]] =
+             Masking.mask(source, ["note"], [@text], [["kontakt: #{first}"]])
+
+    assert note == "kontakt: #{hd(masked)}"
+  end
+
+  test "prefers the exact spelling when surnames differ only by case" do
+    source = "case-surnames-#{System.unique_integer([:positive])}"
+
+    assert [[nowak, upper, note]] =
+             Masking.mask(source, ["surname", "last_name", "note"], [@text, @text, @text], [
+               ["Nowak", "NOWAK", "Nowak"]
+             ])
+
+    assert nowak =~ @alias and upper =~ @alias
+    assert nowak != upper
+    assert note == nowak
+  end
+
+  test "does not replace the surname prefix inside an alias token" do
+    source = "alias-prefix-#{System.unique_integer([:positive])}"
+
+    assert [[iban]] =
+             Masking.mask(source, ["account_number"], [@text], [["1234567890123"]])
+
+    assert iban =~ ~r/^IBAN_[a-z2-7]{8}$/
+
+    assert [[cell, note]] =
+             Masking.mask(source, ["surname", "note"], [@text, @text], [["IBAN", iban]])
+
+    assert cell =~ @alias
+    assert note == iban
+  end
+
+  test "still masks a known surname in text that only looks like an alias token" do
+    source = "alias-lookalike-#{System.unique_integer([:positive])}"
+    Masking.mask(source, ["surname"], [@text], [["Kowalski"]])
+
+    # The local value is the second path: the surname cell of the same result.
+    for {names, row} <- [
+          {["note"], ["KOWALSKI_umowapdf"]},
+          {["note", "surname"], ["KOWALSKI_umowapdf", "Kowalski"]}
+        ] do
+      [[note | _]] = Masking.mask(source, names, Enum.map(names, fn _ -> @text end), [row])
+      refute note =~ ~r/kowalski/i
+    end
+  end
+
+  test "a one-letter name cell does not become a local value" do
+    source = "one-letter-#{System.unique_integer([:positive])}"
+
+    assert [[cell, note]] =
+             Masking.mask(source, ["surname", "note"], [@text, @text], [["A", "A"]])
+
+    assert cell =~ @alias
+    assert note == "A"
+    assert [["A"]] = Masking.mask(source, ["note"], [@text], [["A"]])
+
+    token = "NAME_abc12345"
+
+    assert [[^token]] =
+             Masking.mask(source, ["note"], [@text], [["A"]], local_values: [{"A", token}])
+  end
 end

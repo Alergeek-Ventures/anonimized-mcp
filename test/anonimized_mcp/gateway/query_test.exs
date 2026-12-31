@@ -88,6 +88,18 @@ defmodule AnonimizedMcp.Gateway.QueryTest do
 
   # Masking of birth-named arrays raised with the cells in the message; whether
   # or not masking handles them, nothing may raise or log the value.
+  test "returns an alias literal as its alias, also for short values" do
+    ng = alias_of("SELECT 'ng' AS surname")
+    assert ng =~ ~r/^NAME_[a-z2-7]{8}$/
+
+    assert {:ok, %{rows: [[^ng]]}} = Gateway.query("gw", "SELECT '#{ng}'::text AS x")
+
+    assert {:ok, %{rows: [[note]]}} =
+             Gateway.query("gw", "SELECT 'wartość: ' || '#{ng}' AS note")
+
+    assert note == "wartość: #{ng}"
+  end
+
   test "never raises or logs cell values" do
     log =
       capture_log(fn ->

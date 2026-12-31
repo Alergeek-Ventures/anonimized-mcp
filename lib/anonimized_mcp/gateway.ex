@@ -73,7 +73,7 @@ defmodule AnonimizedMcp.Gateway do
     with {:ok, source} <- Sources.fetch(source_name),
          {:ok, names} <- names(source),
          {:ok, statement} <- Statement.parse(sql, names),
-         {:ok, rewritten, params} <- Literals.substitute(sql, source.name),
+         {:ok, rewritten, params, locals} <- Literals.substitute(sql, source.name),
          :ok <- explainable(statement, params) do
       started = System.monotonic_time(:millisecond)
 
@@ -86,6 +86,7 @@ defmodule AnonimizedMcp.Gateway do
               query.result_types,
               Enum.take(result.rows, limit),
               lineage: Lineage.columns(statement, query.columns),
+              local_values: locals,
               fields:
                 Composites.fields(
                   Sources.connection(source),
@@ -110,7 +111,7 @@ defmodule AnonimizedMcp.Gateway do
           # Error positions refer to the executed text; map them back to the agent's SQL.
           wrapper = if Statement.select?(statement), do: byte_size(@select_prefix), else: 0
           shift = wrapper + byte_size(rewritten) - byte_size(sql)
-          {:error, database_error(source.name, error, shift)}
+          {:error, database_error(source.name, error, shift, locals)}
       end
     end
   rescue
@@ -251,14 +252,14 @@ defmodule AnonimizedMcp.Gateway do
   defp catalog(source, refresh?) do
     case Catalog.get(source, refresh?) do
       {:ok, catalog} -> {:ok, catalog}
-      {:error, error} -> {:error, database_error(source.name, error, 0)}
+      {:error, error} -> {:error, database_error(source.name, error, 0, [])}
     end
   end
 
   defp names(source) do
     case Catalog.names(source) do
       {:ok, names} -> {:ok, names}
-      {:error, error} -> {:error, database_error(source.name, error, 0)}
+      {:error, error} -> {:error, database_error(source.name, error, 0, [])}
     end
   end
 
@@ -296,14 +297,15 @@ defmodule AnonimizedMcp.Gateway do
   defp database_error(
          source,
          %Postgrex.Error{postgres: %{code: code, pg_code: pg_code} = pg},
-         shift
+         shift,
+         locals
        ) do
     message =
       if String.starts_with?(pg_code, "22"),
         do: String.replace(pg.message, ~r/"(?s:.*)"|'(?s:.*)'/u, "<value>"),
         else: pg.message
 
-    message = Masking.scrub(source, message)
+    message = Masking.scrub(source, message, local_values: locals)
 
     position =
       case pg[:position] do
@@ -317,13 +319,13 @@ defmodule AnonimizedMcp.Gateway do
     "Database error #{pg_code} (#{code})#{position}: #{message}"
   end
 
-  defp database_error(_source, :alias_type, _shift),
+  defp database_error(_source, :alias_type, _shift, _locals),
     do:
       "An alias was compared with a column that is not text, so its value could not be " <>
         "bound. Cast the column to text: birth_date::text = 'BIRTHDATE_...'."
 
-  defp database_error(_source, %DBConnection.ConnectionError{}, _shift),
+  defp database_error(_source, %DBConnection.ConnectionError{}, _shift, _locals),
     do: "The database is unreachable or the query timed out."
 
-  defp database_error(_source, _error, _shift), do: "The query failed."
+  defp database_error(_source, _error, _shift, _locals), do: "The query failed."
 end
