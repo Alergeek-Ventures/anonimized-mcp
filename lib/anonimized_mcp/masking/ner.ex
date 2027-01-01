@@ -15,6 +15,8 @@ defmodule AnonimizedMcp.Masking.Ner do
 
   require Logger
 
+  alias AnonimizedMcp.Masking.Identifiers
+
   @repo "bardsai/eu-pii-anonimization-multilang-v2"
   @revision "5e61416e77675881185767fc0c67759d48b35592"
   @files %{
@@ -60,11 +62,8 @@ defmodule AnonimizedMcp.Masking.Ner do
   @digit_types ~w(PERSON_IDENTIFIER BANK_ACCOUNT_IDENTIFIER PAYMENT_CARD ACCOUNT_IDENTIFIER
                   DOCUMENT_IDENTIFIER VEHICLE_IDENTIFIER)
 
-  # Polish vehicle plates: a voivodeship letter and district code, then five
-  # characters starting with a digit (WA 12345, KR 7XY12) or, after a
-  # three-letter code, four mixing letters and digits (WPI A123). ORD1234 and
-  # FV/2024/03/117 do not fit.
-  @plate ~r/^[BCDEFGKLNOPRSTWZ](?:[A-Z] ?\d[A-Z0-9]{4}|[A-Z]{2} ?(?:\d[A-Z0-9]{4}|(?=[A-Z0-9]{0,3}[A-Z])(?=[A-Z0-9]{0,3}\d)[A-Z0-9]{4}))$/
+  # Polish vehicle plates are recognised by Identifiers.plate?/1, which
+  # checks the distinguishing mark against the official table.
 
   @word ~r/[^\s,;|"<>()\[\]{}*^]+/u
   @edges ~r/^[(\[{<"'«„]*(.*?)[)\]}>"'».,;:!?]*$/su
@@ -283,7 +282,7 @@ defmodule AnonimizedMcp.Masking.Ner do
     upper = String.upcase(value)
 
     value in [upper, Regex.replace(~r/\p{L}+/u, upper, &String.capitalize/1)] and
-      Regex.match?(@plate, upper)
+      Identifiers.plate?(upper)
   end
 
   defp digit_count(value), do: value |> String.replace(~r/\D/, "") |> byte_size()
