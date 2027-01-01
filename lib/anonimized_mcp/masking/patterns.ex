@@ -225,12 +225,17 @@ defmodule AnonimizedMcp.Masking.Patterns do
     end
   end
 
+  # A rejected candidate hides the tail after its first separator when
+  # the scan matched across it ("KOD W0KOT", "LUB W0KOT"), so the tail is
+  # retried as a candidate of its own. A letter-and-digit head is an
+  # individualized plate instead: the tail is its serial ("W0 A1BCD").
   defp retry_inside?(value) do
-    value
-    |> String.split(~r/[\s\-\x{00A0}\x{202F}]/u, parts: 2)
-    |> hd()
-    |> Identifiers.plate_prefix?()
-    |> Kernel.!()
+    head =
+      value
+      |> String.split(~r/[\s\-\x{00A0}\x{202F}]/u, parts: 2)
+      |> hd()
+
+    not (Regex.match?(~r/^[A-Za-z]\d$/, head) and Identifiers.plate_prefix?(head))
   end
 
   defp valid?(nil, _value), do: true
@@ -254,39 +259,58 @@ defmodule AnonimizedMcp.Masking.Patterns do
   defp valid?(:ipv4, value),
     do: value |> String.split(".") |> Enum.all?(&(String.to_integer(&1) < 256))
 
-  # Lower-case plates and VINs without a numeric tail are only masked next
-  # to words that name them, so ordinary lower-case tokens stay readable.
-  @plate_context ~r/(?<![\p{L}0-9])(?:rej(?![\p{L}0-9])|rejestr|tablic|pojazd)/iu
-  @vin_context ~r/(?<![\p{L}0-9])(?:vin(?![\p{L}0-9])|nadwozi)/iu
-
-  @candidate ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:[- \x{00A0}\x{202F}]{1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z][A-Za-z0-9]{2,4}|[A-Za-z0-9]{17})(?![\p{L}0-9_-])/u
+  # Lower-case plates and VINs without a valid numeric tail are only masked
+  # when a word names them. One label covers its whole segment: every
+  # candidate of the matching kind after it, up to the next newline,
+  # semicolon or label; once the list has started, a token that is
+  # neither a candidate nor a list conjunction ends it. A label after a
+  # candidate covers only that
+  # candidate, and only when no segment boundary and no other candidate
+  # stands between them. Label words match whole ("rejestracyjny",
+  # "nadwozia"), so the label of the next segment cannot reach back.
+  @plate_label ~r/(?<![\p{L}0-9])(?:rej\.?(?![\p{L}0-9])|rejestr\p{L}*(?![\p{L}0-9])|tablic\p{L}*(?![\p{L}0-9])|pojazd\p{L}*(?![\p{L}0-9]))/iu
+  @vin_label ~r/(?<![\p{L}0-9])(?:vin(?![\p{L}0-9])|nadwozi\p{L}*(?![\p{L}0-9]))/iu
 
   defp context_spans(text) do
-    plates =
+    plate_labels = label_spans(text, @plate_label)
+    vin_labels = label_spans(text, @vin_label)
+    boundaries = boundary_tree(text, plate_labels ++ vin_labels)
+
+    plate_candidates =
       candidate_spans(
         text,
         ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:[- \x{00A0}\x{202F}]{1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z][A-Za-z0-9]{2,4})(?![\p{L}0-9_-])/u,
-        fn value, start, len ->
-          Identifiers.plate?(value) and near?(text, start, len, @plate_context)
-        end,
+        fn value, _, _ -> Identifiers.plate?(value) end,
         &retry_inside?/1
       )
-      |> Enum.map(fn {start, len} -> {start, len, "ID"} end)
 
-    vins =
+    vin_candidates =
       candidate_spans(
         text,
         ~r/(?<![\p{L}0-9_-])[A-Za-z0-9]{17}(?![\p{L}0-9_-])/u,
-        fn value, start, len ->
-          vin_shaped?(value) and
-            ((value == String.upcase(value) and Identifiers.vin?(value)) or
-               near?(text, start, len, @vin_context))
-        end,
+        fn value, _, _ -> vin_shaped?(value) end,
         fn _value -> false end
       )
+
+    all_candidates = Enum.sort_by(plate_candidates ++ vin_candidates, &elem(&1, 0))
+
+    plates =
+      labelled(plate_candidates, text, boundaries, plate_labels, all_candidates)
       |> Enum.map(fn {start, len} -> {start, len, "ID"} end)
 
-    plates ++ vins
+    labelled_vins =
+      labelled(vin_candidates, text, boundaries, vin_labels, all_candidates) |> MapSet.new()
+
+    filtered_vins =
+      Enum.filter(vin_candidates, fn {start, len} = candidate ->
+        value = binary_part(text, start, len)
+
+        (value == String.upcase(value) and Identifiers.vin?(value)) or
+          MapSet.member?(labelled_vins, candidate)
+      end)
+      |> Enum.map(fn {start, len} -> {start, len, "ID"} end)
+
+    plates ++ filtered_vins
   end
 
   defp vin_shaped?(value) do
@@ -296,56 +320,95 @@ defmodule AnonimizedMcp.Masking.Patterns do
       Regex.match?(~r/[A-Z]/, upcased) and Regex.match?(~r/\d/, upcased)
   end
 
-  # The label may sit before the identifier or right after it, but a label
-  # that belongs to a neighbouring identifier does not count, and a match
-  # cut by the edge of the context window is not a word boundary. Only a
-  # bounded window (128 bytes, aligned to a character boundary) is looked
-  # at, so the cost stays constant whatever the text length.
-  @context_window 128
+  defp label_spans(text, regex),
+    do: for([{start, len}] <- Regex.scan(regex, text, return: :index), do: {start, len})
 
-  @spec near?(String.t(), non_neg_integer(), non_neg_integer(), Regex.t()) :: boolean()
-  defp near?(text, start, len, trigger) do
-    {before, before_truncated} = window_before(text, start)
-    {after_text, after_extended, after_truncated, next_char} = window_after(text, start + len)
+  # Segment boundaries are newlines, semicolons and label starts.
+  defp boundary_tree(text, labels) do
+    positions =
+      for [{start, _len}] <- Regex.scan(~r/[\n;\r]/, text, return: :index), do: start
 
-    before_label?(before, trigger, before_truncated) or
-      after_label?(after_text, after_extended, trigger, after_truncated, next_char)
+    (positions ++ Enum.map(labels, &elem(&1, 0)))
+    |> Enum.uniq()
+    |> Enum.map(&{&1, true})
+    |> :gb_trees.from_list()
   end
 
-  defp window_before(text, start) do
-    size = min(@context_window, start)
-    from = start - size
-    slice = binary_part(text, from, size)
-    aligned = drop_leading_continuation_bytes(slice)
-    {aligned, from + (size - byte_size(aligned)) > 0}
+  defp labelled(candidates, text, boundaries, labels, all_candidates) do
+    by_start = :gb_trees.from_list(labels)
+
+    by_neg_start =
+      :gb_trees.from_list(Enum.map(labels, fn {start, len} -> {-start, len} end))
+
+    by_candidate =
+      :gb_trees.from_list(Enum.map(all_candidates, fn {start, len} -> {start, len} end))
+
+    forward = forward_labelled(text, by_neg_start, boundaries, all_candidates)
+
+    Enum.filter(candidates, fn {start, len} ->
+      MapSet.member?(forward, {start, len}) or
+        backward_labelled?(start, start + len, by_start, boundaries, by_candidate)
+    end)
   end
 
-  defp window_after(text, from) do
-    remaining = byte_size(text) - from
-    size = min(@context_window, remaining)
-    slice = binary_part(text, from, size) |> drop_trailing_partial_bytes()
-    # The neighbour check looks a little past the window, so a candidate
-    # cut by the window edge still counts as a candidate.
-    extended_size = min(@context_window + 32, remaining)
-    extended = binary_part(text, from, extended_size) |> drop_trailing_partial_bytes()
+  # A candidate is in the list a label opened when no boundary stands
+  # between the label and it and every candidate since the label is
+  # chained by list gaps; a broken chain stays broken until the next label.
+  defp forward_labelled(text, by_neg_start, boundaries, all_candidates) do
+    {forward, _prev} =
+      Enum.reduce(all_candidates, {MapSet.new(), nil}, fn {start, len} = candidate,
+                                                          {forward, prev} ->
+        label_end = predecessor_label_end(by_neg_start, start)
 
-    next_char =
-      if from + byte_size(slice) < byte_size(text) do
-        {grapheme, _} =
-          String.next_grapheme(
-            binary_part(text, from + byte_size(slice), byte_size(text) - from - byte_size(slice))
-          )
+        in_list =
+          label_end != nil and label_end <= start and
+            not between?(boundaries, label_end, start) and
+            chain_gap?(text, prev, label_end, start)
 
-        grapheme
-      end
+        {if(in_list, do: MapSet.put(forward, candidate), else: forward),
+         {start, start + len, in_list}}
+      end)
 
-    {slice, extended, byte_size(slice) < remaining, next_char}
+    forward
   end
 
-  defp drop_leading_continuation_bytes(<<b, rest::binary>>) when b in 128..191,
-    do: drop_leading_continuation_bytes(rest)
+  defp predecessor_label_end(by_neg_start, start) do
+    case :gb_trees.next(:gb_trees.iterator_from(-start, by_neg_start)) do
+      {neg_start, label_len, _iter} -> -neg_start + label_len
+      _none -> nil
+    end
+  end
 
-  defp drop_leading_continuation_bytes(binary), do: binary
+  # The first candidate after a label may have prose before it; later
+  # ones only list punctuation and conjunctions since the previous
+  # candidate, which must itself be in the list.
+  defp chain_gap?(_text, nil, _label_end, _start), do: true
+
+  defp chain_gap?(text, {prev_start, prev_end, prev_in_list}, label_end, start) do
+    prev_start < label_end or
+      (prev_in_list and gap_clean?(text, prev_end, start))
+  end
+
+  defp gap_clean?(text, from, to) do
+    cleaned =
+      text
+      |> binary_part(from, to - from)
+      |> String.downcase()
+      |> String.replace(~r/(?<![\p{L}0-9])(?:i|lub|oraz|a)(?![\p{L}0-9])/u, " ")
+
+    not Regex.match?(~r/[\p{L}0-9]/u, cleaned)
+  end
+
+  defp backward_labelled?(start, finish, by_start, boundaries, by_candidate) do
+    case :gb_trees.next(:gb_trees.iterator_from(finish, by_start)) do
+      {label_start, _label_len, _iter} ->
+        not between?(boundaries, finish, label_start) and
+          not between?(by_candidate, start + 1, label_start)
+
+      _none ->
+        false
+    end
+  end
 
   defp drop_trailing_partial_bytes(binary) do
     if String.valid?(binary),
@@ -353,44 +416,11 @@ defmodule AnonimizedMcp.Masking.Patterns do
       else: drop_trailing_partial_bytes(binary_part(binary, 0, byte_size(binary) - 1))
   end
 
-  defp before_label?(slice, trigger, truncated) do
-    Enum.any?(Regex.scan(trigger, slice, return: :index), fn [{s, l}] ->
-      between = binary_part(slice, s + l, byte_size(slice) - s - l)
-
-      not (truncated and s == 0) and not candidate_immediately_after?(between)
-    end)
-  end
-
-  defp after_label?(slice, extended, trigger, truncated, next_char) do
-    Enum.any?(Regex.scan(trigger, slice, return: :index), fn [{s, l}] ->
-      remainder = binary_part(extended, s + l, byte_size(extended) - s - l)
-
-      # A label ending exactly at the window edge is complete when the
-      # next character past the window is not a letter or digit.
-      complete_at_edge? =
-        not (truncated and s + l == byte_size(slice)) or
-          (next_char != nil and not Regex.match?(~r/[\p{L}0-9]/u, next_char))
-
-      complete_at_edge? and not candidate_immediately_after?(remainder)
-    end)
-  end
-
-  # The trigger names the candidate only when that candidate is the first
-  # token after it (separated by punctuation or spaces alone). A candidate
-  # further away has its own label standing between it and this trigger,
-  # so it must not steal this one.
-  defp candidate_immediately_after?(remainder) do
-    case Regex.run(~r/[\p{L}0-9]/u, remainder, return: :index) do
-      [{pos, _len} | _] ->
-        match?(
-          [{0, _} | _],
-          Regex.run(@candidate, binary_part(remainder, pos, byte_size(remainder) - pos),
-            return: :index
-          )
-        )
-
-      nil ->
-        false
+  # Whether the tree holds a key in [from, to).
+  defp between?(tree, from, to) do
+    case :gb_trees.next(:gb_trees.iterator_from(from, tree)) do
+      {key, _value, _iter} when key < to -> true
+      _other -> false
     end
   end
 
