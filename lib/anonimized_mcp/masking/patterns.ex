@@ -100,13 +100,13 @@ defmodule AnonimizedMcp.Masking.Patterns do
     ((@patterns
       |> Enum.flat_map(fn {type, regex, check} ->
         if check == :plate do
-          scan_validated(
+          candidate_spans(
             text,
             regex,
-            fn value, start, _len -> at_boundary?(text, start) and valid?(check, value) end,
-            &retry_inside?/1,
-            fn start, len -> {start, len, type} end
+            fn value, _, _ -> valid?(check, value) end,
+            &retry_inside?/1
           )
+          |> Enum.map(fn {start, len} -> {start, len, type} end)
         else
           for [{start, len}] <- Regex.scan(regex, text, return: :index),
               valid?(check, binary_part(text, start, len)),
@@ -132,55 +132,48 @@ defmodule AnonimizedMcp.Masking.Patterns do
   end
 
   # Regex.scan/3 skips past a candidate that validation rejects, so a real
-  # plate right behind a look-alike ("KOD W0KOT") is never tried. Retry one
-  # grapheme after a rejected candidate instead, unless its first token is
-  # a real distinguishing prefix: then the whole candidate is one attempted
-  # plate ("W0 A1BCD") and nothing inside it is retried.
-  defp scan_validated(text, regex, valid?, retry?, to_span) do
-    scan_validated(text, regex, valid?, retry?, to_span, 0, byte_size(text), [])
+  # plate right behind a look-alike ("KOD W0KOT") is never tried. One scan
+  # over the whole text keeps this linear; a rejected candidate is retried
+  # only in the small slice after its separator, and only when its first
+  # token is not a real distinguishing prefix (otherwise the whole
+  # candidate is one attempted plate, "W0 A1BCD").
+  defp candidate_spans(text, regex, valid?, retry?) do
+    Enum.flat_map(Regex.scan(regex, text, return: :index), fn [{start, len}] ->
+      value = binary_part(text, start, len)
+
+      cond do
+        valid?.(value, start, len) ->
+          [{start, len}]
+
+        retry?.(value) ->
+          retry_after_separator(text, regex, valid?, value, start)
+
+        true ->
+          []
+      end
+    end)
   end
 
-  defp scan_validated(_text, _regex, _valid?, _retry?, _to_span, offset, size, acc)
-       when offset >= size,
-       do: Enum.reverse(acc)
+  defp retry_after_separator(text, regex, valid?, value, start) do
+    with {index, 1} <- :binary.match(value, [" ", "-"]),
+         " " <- binary_part(value, index, 1) do
+      from = start + index + 1
+      slice = binary_part(text, from, min(64, byte_size(text) - from))
 
-  defp scan_validated(text, regex, valid?, retry?, to_span, offset, size, acc) do
-    remaining = binary_part(text, offset, size - offset)
+      case Regex.run(regex, slice, return: :index) do
+        [{rel, len} | _] ->
+          sub = binary_part(slice, rel, len)
 
-    case Regex.run(regex, remaining, return: :index) do
-      nil ->
-        Enum.reverse(acc)
+          if binary_part(slice, 0, rel) == :binary.copy(" ", rel) and
+               valid?.(sub, from + rel, len),
+             do: [{from + rel, len}],
+             else: []
 
-      [{rel_start, len} | _] ->
-        start = offset + rel_start
-        value = binary_part(text, start, len)
-
-        cond do
-          valid?.(value, start, len) ->
-            scan_validated(text, regex, valid?, retry?, to_span, start + len, size, [
-              to_span.(start, len) | acc
-            ])
-
-          retry?.(value) ->
-            {grapheme, _} =
-              String.next_grapheme(
-                binary_part(remaining, rel_start, byte_size(remaining) - rel_start)
-              )
-
-            scan_validated(
-              text,
-              regex,
-              valid?,
-              retry?,
-              to_span,
-              start + byte_size(grapheme),
-              size,
-              acc
-            )
-
-          true ->
-            scan_validated(text, regex, valid?, retry?, to_span, start + len, size, acc)
-        end
+        _ ->
+          []
+      end
+    else
+      _ -> []
     end
   end
 
@@ -190,14 +183,6 @@ defmodule AnonimizedMcp.Masking.Patterns do
     |> hd()
     |> Identifiers.plate_prefix?()
     |> Kernel.!()
-  end
-
-  defp at_boundary?(_text, 0), do: true
-
-  defp at_boundary?(text, start) do
-    prefix = binary_part(text, 0, start)
-    {grapheme, _} = prefix |> String.reverse() |> String.next_grapheme()
-    not Regex.match?(~r/[\p{L}0-9_-]/u, grapheme)
   end
 
   defp valid?(nil, _value), do: true
@@ -230,29 +215,28 @@ defmodule AnonimizedMcp.Masking.Patterns do
 
   defp context_spans(text) do
     plates =
-      scan_validated(
+      candidate_spans(
         text,
         ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:-| {1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:-| {1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:-| {1,2})?[A-Za-z][A-Za-z0-9]{2,4})(?![\p{L}0-9_-])/u,
         fn value, start, len ->
-          at_boundary?(text, start) and Identifiers.plate?(value) and
-            near?(text, start, len, @plate_context)
+          Identifiers.plate?(value) and near?(text, start, len, @plate_context)
         end,
-        &retry_inside?/1,
-        fn start, len -> {start, len, "ID"} end
+        &retry_inside?/1
       )
+      |> Enum.map(fn {start, len} -> {start, len, "ID"} end)
 
     vins =
-      scan_validated(
+      candidate_spans(
         text,
         ~r/(?<![\p{L}0-9_-])[A-Za-z0-9]{17}(?![\p{L}0-9_-])/u,
         fn value, start, len ->
-          at_boundary?(text, start) and vin_shaped?(value) and
+          vin_shaped?(value) and
             ((value == String.upcase(value) and Identifiers.vin?(value)) or
                near?(text, start, len, @vin_context))
         end,
-        fn _value -> false end,
-        fn start, len -> {start, len, "ID"} end
+        fn _value -> false end
       )
+      |> Enum.map(fn {start, len} -> {start, len, "ID"} end)
 
     plates ++ vins
   end
@@ -266,19 +250,48 @@ defmodule AnonimizedMcp.Masking.Patterns do
 
   # The label may sit before the identifier or right after it, but a label
   # that belongs to a neighbouring identifier does not count, and a match
-  # cut by the edge of the 32-character window is not a word boundary.
+  # cut by the edge of the context window is not a word boundary. Only a
+  # bounded window (128 bytes, aligned to a character boundary) is looked
+  # at, so the cost stays constant whatever the text length.
+  @context_window 128
+
   @spec near?(String.t(), non_neg_integer(), non_neg_integer(), Regex.t()) :: boolean()
   defp near?(text, start, len, trigger) do
-    prefix = binary_part(text, 0, start)
-    before = String.slice(prefix, -32..-1//1)
-    before_truncated = String.length(prefix) > 32
-
-    rest = binary_part(text, start + len, byte_size(text) - start - len)
-    after_text = String.slice(rest, 0, 32)
-    after_truncated = String.length(rest) > 32
+    {before, before_truncated} = window_before(text, start)
+    {after_text, after_extended, after_truncated} = window_after(text, start + len)
 
     before_label?(before, trigger, before_truncated) or
-      after_label?(after_text, trigger, after_truncated)
+      after_label?(after_text, after_extended, trigger, after_truncated)
+  end
+
+  defp window_before(text, start) do
+    size = min(@context_window, start)
+    from = start - size
+    slice = binary_part(text, from, size)
+    aligned = drop_leading_continuation_bytes(slice)
+    {aligned, from + (size - byte_size(aligned)) > 0}
+  end
+
+  defp window_after(text, from) do
+    remaining = byte_size(text) - from
+    size = min(@context_window, remaining)
+    slice = binary_part(text, from, size) |> drop_trailing_partial_bytes()
+    # The neighbour check looks a little past the window, so a candidate
+    # cut by the window edge still counts as a candidate.
+    extended_size = min(@context_window + 32, remaining)
+    extended = binary_part(text, from, extended_size) |> drop_trailing_partial_bytes()
+    {slice, extended, byte_size(slice) < remaining}
+  end
+
+  defp drop_leading_continuation_bytes(<<b, rest::binary>>) when b in 128..191,
+    do: drop_leading_continuation_bytes(rest)
+
+  defp drop_leading_continuation_bytes(binary), do: binary
+
+  defp drop_trailing_partial_bytes(binary) do
+    if String.valid?(binary),
+      do: binary,
+      else: drop_trailing_partial_bytes(binary_part(binary, 0, byte_size(binary) - 1))
   end
 
   defp before_label?(slice, trigger, truncated) do
@@ -288,10 +301,12 @@ defmodule AnonimizedMcp.Masking.Patterns do
     end)
   end
 
-  defp after_label?(slice, trigger, truncated) do
+  defp after_label?(slice, extended, trigger, truncated) do
     Enum.any?(Regex.scan(trigger, slice, return: :index), fn [{s, l}] ->
+      remainder = binary_part(extended, s + l, byte_size(extended) - s - l)
+
       not (truncated and s + l == byte_size(slice)) and
-        not Regex.match?(@candidate, binary_part(slice, s + l, byte_size(slice) - s - l))
+        not Regex.match?(@candidate, remainder)
     end)
   end
 

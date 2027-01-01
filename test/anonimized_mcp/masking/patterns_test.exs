@@ -186,4 +186,11 @@ defmodule AnonimizedMcp.Masking.PatternsTest do
     assert [] = Patterns.spans("W0 A1BCD")
     assert [] = Patterns.spans("kr7xy12" <> String.duplicate(" ", 29) <> "rejected")
   end
+
+  test "long text with many rejected candidates stays correct" do
+    filler = String.duplicate("FV12345 kr7xy12\n", 12_000)
+    text = filler <> " nr rej. kr7xy12 " <> String.duplicate("FV12345 kr7xy12\n", 12_000)
+    at = byte_size(filler) + 9
+    assert [{^at, 7, "ID"}] = Patterns.spans(text)
+  end
 end
