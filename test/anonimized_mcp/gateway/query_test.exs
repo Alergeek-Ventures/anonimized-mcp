@@ -100,6 +100,21 @@ defmodule AnonimizedMcp.Gateway.QueryTest do
     assert note == "wartość: #{ng}"
   end
 
+  test "refuses the xml type and XML expressions before running" do
+    for sql <- [
+          "SELECT '<a/>'::xml AS x",
+          "SELECT CAST('<a/>' AS xml) AS x",
+          "SELECT xmlparse(document '<a/>') AS x",
+          "SELECT xmlelement(name a) AS x",
+          "SELECT * FROM json_to_record('{\"a\":\"<a/>\"}') AS x(a xml)"
+        ] do
+      assert {:error, message} = Gateway.query("gw", sql)
+      assert message =~ "not available", sql
+    end
+
+    assert {:ok, %{rows: [["<a/>"]]}} = Gateway.query("gw", "SELECT '<a/>'::text AS x")
+  end
+
   test "never raises or logs cell values" do
     log =
       capture_log(fn ->

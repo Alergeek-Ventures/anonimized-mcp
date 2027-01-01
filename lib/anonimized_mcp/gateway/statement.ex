@@ -10,6 +10,9 @@ defmodule AnonimizedMcp.Gateway.Statement do
   than refused by name: aggregates, window functions, date and time, JSON,
   arrays, numbers, and text functions that return parts of their input
   unchanged. Casts to `bytea` are refused too, since `bytea` prints as hex.
+  The `xml` type and XML expressions are refused in every form the parser
+  produces (casts, typed literals, column definitions, XML constructors),
+  including types the source defines on top of `xml`; no source needs them.
   Attribute notation (`(name).reverse`, `alias.reverse`) is a function call
   too, so a trailing name must be a known column or an allowed function.
 
@@ -57,8 +60,13 @@ defmodule AnonimizedMcp.Gateway.Statement do
   name must be a column of the source, a name the statement gives to a
   column (unless a function has that name too), or an allowed function.
   """
-  @spec parse(String.t(), %{columns: MapSet.t(), functions: MapSet.t()}) ::
-          {:ok, PgQuery.Node.t()} | {:error, String.t()}
+  @type names :: %{
+          required(:columns) => MapSet.t(String.t()),
+          required(:functions) => MapSet.t(String.t()),
+          optional(:xml_types) => MapSet.t({String.t(), String.t()})
+        }
+
+  @spec parse(String.t(), names()) :: {:ok, PgQuery.Node.t()} | {:error, String.t()}
   def parse(sql, names \\ %{columns: MapSet.new(), functions: MapSet.new()}) do
     case PgQuery.parse(sql) do
       # EXPLAIN ANALYZE runs the explained statement.
@@ -79,11 +87,16 @@ defmodule AnonimizedMcp.Gateway.Statement do
       when kind in [:select_stmt, :explain_stmt] ->
         references = statement |> references([], :input) |> Enum.reverse()
         # A name the statement defines cannot vouch for a function's name.
-        names =
+        columns =
           for {:name, name} <- references,
               not MapSet.member?(names.functions, name),
               into: names.columns,
               do: name
+
+        names =
+          names
+          |> Map.put(:columns, columns)
+          |> Map.put_new(:xml_types, MapSet.new())
 
         case Enum.find(references, &refused?(&1, names)) do
           nil ->
@@ -110,6 +123,12 @@ defmodule AnonimizedMcp.Gateway.Statement do
 
           {:cast, "bytea"} ->
             {:error, "Casts to bytea are not available; they print values as hex."}
+
+          {:type_name, _parts} ->
+            {:error, "The xml type is not available."}
+
+          {:xml_expr} ->
+            {:error, "XML expressions are not available."}
         end
 
       {:ok, %{stmts: [_]}} ->
@@ -130,6 +149,16 @@ defmodule AnonimizedMcp.Gateway.Statement do
   defp refused?({:relation, name}, _names), do: name in @blocked_relations
   defp refused?({:cast, type}, _names), do: type == "bytea"
   defp refused?({:name, _name}, _names), do: false
+  defp refused?({:xml_expr}, _names), do: true
+
+  # A type name is the xml type itself (in any letter case or quoting, with
+  # or without a schema) or a type the source builds on it, such as a domain
+  # over xml, an array of either, or a composite with such a field.
+  defp refused?({:type_name, parts}, names) do
+    last = List.last(parts) || ""
+
+    String.downcase(last) == "xml" or xml_type?(parts, names.xml_types)
+  end
 
   defp refused?({:function, name, context}, _names) do
     (name not in @allowed_functions and not String.starts_with?(name, @json_prefixes)) or
@@ -137,7 +166,23 @@ defmodule AnonimizedMcp.Gateway.Statement do
   end
 
   defp refused?({:attribute, name, context}, names),
-    do: not MapSet.member?(names, name) and refused?({:function, name, context}, names)
+    do:
+      not MapSet.member?(names.columns, name) and
+        refused?({:function, name, context}, names)
+
+  # A qualified name matches only its own schema; an unqualified one matches
+  # any schema, since which saved type it resolves to is the search path's
+  # call, not the parser's.
+  defp xml_type?([name], xml_types),
+    do: Enum.any?(xml_types, fn {_schema, type} -> type == name end)
+
+  defp xml_type?([_catalog, schema, name], xml_types),
+    do: MapSet.member?(xml_types, {schema, name})
+
+  defp xml_type?([schema, name], xml_types),
+    do: MapSet.member?(xml_types, {schema, name})
+
+  defp xml_type?(_parts, _xml_types), do: false
 
   # `context` is `:output` wherever a value can become a result column, at
   # any depth: select lists, VALUES rows and functions in FROM.
@@ -207,6 +252,25 @@ defmodule AnonimizedMcp.Gateway.Statement do
     |> references(Enum.reverse(attributes, acc), context)
   end
 
+  # XML constructors and tests (XMLPARSE, XMLELEMENT, IS DOCUMENT, ...) are
+  # XmlExpr nodes, not function calls, so the allowlist never sees them.
+  defp references(%PgQuery.XmlExpr{} = expr, acc, context),
+    do: expr |> Map.from_struct() |> Map.values() |> references([{:xml_expr} | acc], context)
+
+  defp references(%PgQuery.XmlSerialize{} = serialize, acc, context),
+    do:
+      serialize
+      |> Map.from_struct()
+      |> Map.values()
+      |> references([{:xml_expr} | acc], context)
+
+  # Every written type (a cast, a typed literal, a column definition) carries
+  # a TypeName, wherever it is nested.
+  defp references(%PgQuery.TypeName{} = type_name, acc, context) do
+    reference = {:type_name, type_parts(type_name)}
+    type_name |> Map.from_struct() |> Map.values() |> references([reference | acc], context)
+  end
+
   # So does `alias.name` when alias has no column called name.
   defp references(%PgQuery.ColumnRef{fields: [_, _ | _] = fields}, acc, context) do
     case List.last(fields) do
@@ -254,4 +318,10 @@ defmodule AnonimizedMcp.Gateway.Statement do
   defp references(_other, acc, _context), do: acc
 
   defp name(%PgQuery.Node{node: {:string, %PgQuery.String{sval: name}}}), do: name
+
+  defp type_parts(%PgQuery.TypeName{names: names}) when is_list(names) do
+    for %PgQuery.Node{node: {:string, %PgQuery.String{sval: name}}} <- names, do: name
+  end
+
+  defp type_parts(_type_name), do: []
 end
