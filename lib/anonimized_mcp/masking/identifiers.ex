@@ -72,7 +72,7 @@ defmodule AnonimizedMcp.Masking.Identifiers do
   @doc "Returns whether `value` alone is the distinguishing prefix of a plate (a district code, or a voivodeship letter and digit)."
   @spec plate_prefix?(String.t()) :: boolean()
   def plate_prefix?(value) do
-    compact = value |> String.upcase() |> String.replace(~r/[\s-]/, "")
+    compact = value |> String.upcase() |> String.replace(~r/[\s\-\x{00A0}\x{202F}]/u, "")
 
     MapSet.member?(@distinguishers, compact) or
       (Regex.match?(~r/^[A-Z]\d$/, compact) and
@@ -90,7 +90,7 @@ defmodule AnonimizedMcp.Masking.Identifiers do
   """
   @spec plate?(String.t()) :: boolean()
   def plate?(value) do
-    compact = value |> String.upcase() |> String.replace(~r/[\s-]/, "")
+    compact = value |> String.upcase() |> String.replace(~r/[\s\-\x{00A0}\x{202F}]/u, "")
 
     cond do
       Regex.match?(~r/^[A-Z]{2}\d[A-Z0-9]{4}$/, compact) ->

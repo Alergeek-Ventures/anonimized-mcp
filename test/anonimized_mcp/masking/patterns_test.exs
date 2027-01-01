@@ -193,4 +193,61 @@ defmodule AnonimizedMcp.Masking.PatternsTest do
     at = byte_size(filler) + 9
     assert [{^at, 7, "ID"}] = Patterns.spans(text)
   end
+
+  test "retry slice aligned to a character boundary does not raise" do
+    assert [{4, 5, "ID"}] = Patterns.spans("KOD W0KOT" <> String.duplicate(" ", 58) <> "\u0105")
+  end
+
+  test "a following identifier with its own label does not steal the bracketed label" do
+    text = "1hgcm82633a004352 (VIN)\nNumer rejestracyjny samochodu: WA 12345"
+    assert [{0, 17, "ID"}, {55, 8, "ID"}] = Patterns.spans(text)
+  end
+
+  test "non-breaking spaces separate a plate mark from its serial" do
+    assert [{0, 9, "ID"}] = Patterns.spans("WA\u00A012345")
+    assert [{0, 10, "ID"}] = Patterns.spans("WA\u202F12345")
+    assert [{8, 9, "ID"}] = Patterns.spans("nr rej. wa\u00A012345")
+  end
+
+  test "a full label ending exactly at the context window edge counts" do
+    text = "kr7xy12" <> String.duplicate(" ", 125) <> "rej. koniec"
+    assert [{0, 7, "ID"}] = Patterns.spans(text)
+  end
+
+  test "random texts around rejected candidates never raise and spans sit on character boundaries" do
+    :rand.seed(:exsss, {1, 2, 3})
+
+    tokens = [
+      "FV12345",
+      "KOD",
+      "kr7xy12",
+      "WA12345",
+      "\u0105\u0107\u0119",
+      "\u0142\u0144\u015B",
+      "rej.",
+      " ",
+      "\n",
+      "\u00A0",
+      "12345",
+      "W0KOT"
+    ]
+
+    for _ <- 1..200 do
+      text = Enum.map_join(1..40, fn _ -> Enum.random(tokens) end)
+
+      boundaries =
+        text
+        |> String.graphemes()
+        |> Enum.scan(0, fn g, acc -> acc + byte_size(g) end)
+        |> MapSet.new()
+
+      spans = Patterns.spans(text)
+
+      for {start, len, _type} <- spans do
+        assert start == 0 or MapSet.member?(boundaries, start)
+        assert MapSet.member?(boundaries, start + len) or start + len == byte_size(text)
+        assert String.valid?(binary_part(text, start, len))
+      end
+    end
+  end
 end

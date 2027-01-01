@@ -68,7 +68,7 @@ defmodule AnonimizedMcp.Masking.Patterns do
     # whole-token detection. After the VAT pattern above, so a number both
     # shapes fit (RO12345) keeps its TAX_ID type.
     {"ID",
-     ~r/(?<![\p{L}0-9_-])(?:[A-Z]{3}(?:-| {1,2})?[A-Z0-9]{4,5}|[A-Z]{2}(?:-| {1,2})?\d[A-Z0-9]{4}|[A-Z]\d(?:-| {1,2})?[A-Z][A-Z0-9]{2,4})(?![\p{L}0-9_-])/u,
+     ~r/(?<![\p{L}0-9_-])(?:[A-Z]{3}(?:[- \x{00A0}\x{202F}]{1,2})?[A-Z0-9]{4,5}|[A-Z]{2}(?:[- \x{00A0}\x{202F}]{1,2})?\d[A-Z0-9]{4}|[A-Z]\d(?:[- \x{00A0}\x{202F}]{1,2})?[A-Z][A-Z0-9]{2,4})(?![\p{L}0-9_-])/u,
      :plate},
     # VINs (1HGCM82633A004352): 17 characters, no I, O or Q (ISO 3779), the
     # last four numeric, with at least one letter so plain numbers stay.
@@ -116,19 +116,54 @@ defmodule AnonimizedMcp.Masking.Patterns do
     # A whole secret wins over an identifier shape inside it, but not over
     # the patterns that name the whole line or address (SENSITIVE, EMAIL),
     # which keep their earlier place.
-    |> Enum.sort_by(fn {_s, _l, type} ->
-      cond do
-        type == :secret -> 1
-        type == "ID" -> 2
-        true -> 0
+    |> remove_overlaps()
+  end
+
+  @doc false
+  @spec priority(String.t() | :secret) :: 0 | 1 | 2
+  def priority(:secret), do: 1
+  def priority("ID"), do: 2
+  def priority(_type), do: 0
+
+  # Highest priority wins, ties by original order; overlapping spans are
+  # dropped. Processing in priority order and keeping the kept spans in a
+  # gb_tree keyed by start costs n log n: a span can only overlap the
+  # kept neighbours around its own start.
+  @spec remove_overlaps([span()]) :: [span()]
+  def remove_overlaps(spans) do
+    spans
+    |> Enum.with_index()
+    |> Enum.sort_by(fn {{_s, _l, type}, seq} -> {priority(type), seq} end)
+    |> Enum.reduce({:gb_trees.empty(), :gb_trees.empty()}, fn {{start, len, type}, _seq},
+                                                              {tree, by_end} ->
+      if overlaps?(tree, by_end, start, start + len) do
+        {tree, by_end}
+      else
+        {:gb_trees.insert(start, {len, type}, tree),
+         :gb_trees.insert(-start, {len, type}, by_end)}
       end
     end)
-    |> Enum.reduce([], fn {start, len, _} = span, kept ->
-      if Enum.any?(kept, fn {s, l, _} -> start < s + l and s < start + len end),
-        do: kept,
-        else: [span | kept]
-    end)
-    |> Enum.sort()
+    |> elem(0)
+    |> :gb_trees.to_list()
+    |> Enum.map(fn {start, {len, type}} -> {start, len, type} end)
+  end
+
+  # `by_end` is the same kept set keyed by negated start, so the kept span
+  # with the largest start below `start` is its first entry at `-start + 1`.
+  defp overlaps?(tree, by_neg_start, start, finish) do
+    successor? =
+      case :gb_trees.next(:gb_trees.iterator_from(start, tree)) do
+        {key, _value, _iter} when key < finish -> true
+        _other -> false
+      end
+
+    predecessor? =
+      case :gb_trees.next(:gb_trees.iterator_from(-start + 1, by_neg_start)) do
+        {neg_key, {len, _type}, _iter} when -neg_key + len > start -> true
+        _other -> false
+      end
+
+    successor? or predecessor?
   end
 
   # Regex.scan/3 skips past a candidate that validation rejects, so a real
@@ -154,17 +189,30 @@ defmodule AnonimizedMcp.Masking.Patterns do
     end)
   end
 
+  @separators [" ", "\u00A0", "\u202F"]
+
   defp retry_after_separator(text, regex, valid?, value, start) do
-    with {index, 1} <- :binary.match(value, [" ", "-"]),
-         " " <- binary_part(value, index, 1) do
-      from = start + index + 1
-      slice = binary_part(text, from, min(64, byte_size(text) - from))
+    with {index, sep_len} <- :binary.match(value, @separators ++ ["-"]),
+         separator when separator in @separators <- binary_part(value, index, sep_len) do
+      from = start + index + sep_len
+
+      # Align the slice end to a character boundary (a cut through a
+      # multi-byte character is invalid UTF-8 for the /u regex), and do
+      # not let a match ending exactly at the slice end pass when more
+      # text follows: the number may continue past the slice, and the
+      # slice end is not a word boundary.
+      slice =
+        binary_part(text, from, min(64, byte_size(text) - from))
+        |> drop_trailing_partial_bytes()
+
+      reaches_text_end = from + byte_size(slice) >= byte_size(text)
 
       case Regex.run(regex, slice, return: :index) do
         [{rel, len} | _] ->
           sub = binary_part(slice, rel, len)
 
-          if binary_part(slice, 0, rel) == :binary.copy(" ", rel) and
+          if String.trim(binary_part(slice, 0, rel)) == "" and
+               (reaches_text_end or rel + len < byte_size(slice)) and
                valid?.(sub, from + rel, len),
              do: [{from + rel, len}],
              else: []
@@ -179,7 +227,7 @@ defmodule AnonimizedMcp.Masking.Patterns do
 
   defp retry_inside?(value) do
     value
-    |> String.split(~r/[\s-]/u, parts: 2)
+    |> String.split(~r/[\s\-\x{00A0}\x{202F}]/u, parts: 2)
     |> hd()
     |> Identifiers.plate_prefix?()
     |> Kernel.!()
@@ -211,13 +259,13 @@ defmodule AnonimizedMcp.Masking.Patterns do
   @plate_context ~r/(?<![\p{L}0-9])(?:rej(?![\p{L}0-9])|rejestr|tablic|pojazd)/iu
   @vin_context ~r/(?<![\p{L}0-9])(?:vin(?![\p{L}0-9])|nadwozi)/iu
 
-  @candidate ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:-| {1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:-| {1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:-| {1,2})?[A-Za-z][A-Za-z0-9]{2,4}|[A-Za-z0-9]{17})(?![\p{L}0-9_-])/u
+  @candidate ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:[- \x{00A0}\x{202F}]{1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z][A-Za-z0-9]{2,4}|[A-Za-z0-9]{17})(?![\p{L}0-9_-])/u
 
   defp context_spans(text) do
     plates =
       candidate_spans(
         text,
-        ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:-| {1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:-| {1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:-| {1,2})?[A-Za-z][A-Za-z0-9]{2,4})(?![\p{L}0-9_-])/u,
+        ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:[- \x{00A0}\x{202F}]{1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:[- \x{00A0}\x{202F}]{1,2})?[A-Za-z][A-Za-z0-9]{2,4})(?![\p{L}0-9_-])/u,
         fn value, start, len ->
           Identifiers.plate?(value) and near?(text, start, len, @plate_context)
         end,
@@ -258,10 +306,10 @@ defmodule AnonimizedMcp.Masking.Patterns do
   @spec near?(String.t(), non_neg_integer(), non_neg_integer(), Regex.t()) :: boolean()
   defp near?(text, start, len, trigger) do
     {before, before_truncated} = window_before(text, start)
-    {after_text, after_extended, after_truncated} = window_after(text, start + len)
+    {after_text, after_extended, after_truncated, next_char} = window_after(text, start + len)
 
     before_label?(before, trigger, before_truncated) or
-      after_label?(after_text, after_extended, trigger, after_truncated)
+      after_label?(after_text, after_extended, trigger, after_truncated, next_char)
   end
 
   defp window_before(text, start) do
@@ -280,7 +328,18 @@ defmodule AnonimizedMcp.Masking.Patterns do
     # cut by the window edge still counts as a candidate.
     extended_size = min(@context_window + 32, remaining)
     extended = binary_part(text, from, extended_size) |> drop_trailing_partial_bytes()
-    {slice, extended, byte_size(slice) < remaining}
+
+    next_char =
+      if from + byte_size(slice) < byte_size(text) do
+        {grapheme, _} =
+          String.next_grapheme(
+            binary_part(text, from + byte_size(slice), byte_size(text) - from - byte_size(slice))
+          )
+
+        grapheme
+      end
+
+    {slice, extended, byte_size(slice) < remaining, next_char}
   end
 
   defp drop_leading_continuation_bytes(<<b, rest::binary>>) when b in 128..191,
@@ -296,18 +355,43 @@ defmodule AnonimizedMcp.Masking.Patterns do
 
   defp before_label?(slice, trigger, truncated) do
     Enum.any?(Regex.scan(trigger, slice, return: :index), fn [{s, l}] ->
-      not (truncated and s == 0) and
-        not Regex.match?(@candidate, binary_part(slice, s + l, byte_size(slice) - s - l))
+      between = binary_part(slice, s + l, byte_size(slice) - s - l)
+
+      not (truncated and s == 0) and not candidate_immediately_after?(between)
     end)
   end
 
-  defp after_label?(slice, extended, trigger, truncated) do
+  defp after_label?(slice, extended, trigger, truncated, next_char) do
     Enum.any?(Regex.scan(trigger, slice, return: :index), fn [{s, l}] ->
       remainder = binary_part(extended, s + l, byte_size(extended) - s - l)
 
-      not (truncated and s + l == byte_size(slice)) and
-        not Regex.match?(@candidate, remainder)
+      # A label ending exactly at the window edge is complete when the
+      # next character past the window is not a letter or digit.
+      complete_at_edge? =
+        not (truncated and s + l == byte_size(slice)) or
+          (next_char != nil and not Regex.match?(~r/[\p{L}0-9]/u, next_char))
+
+      complete_at_edge? and not candidate_immediately_after?(remainder)
     end)
+  end
+
+  # The trigger names the candidate only when that candidate is the first
+  # token after it (separated by punctuation or spaces alone). A candidate
+  # further away has its own label standing between it and this trigger,
+  # so it must not steal this one.
+  defp candidate_immediately_after?(remainder) do
+    case Regex.run(~r/[\p{L}0-9]/u, remainder, return: :index) do
+      [{pos, _len} | _] ->
+        match?(
+          [{0, _} | _],
+          Regex.run(@candidate, binary_part(remainder, pos, byte_size(remainder) - pos),
+            return: :index
+          )
+        )
+
+      nil ->
+        false
+    end
   end
 
   # Migration versions and other timestamps (20241018120000) are 14 digits
