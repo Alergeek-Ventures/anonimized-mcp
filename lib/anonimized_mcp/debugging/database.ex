@@ -66,7 +66,8 @@ defmodule AnonimizedMcp.Debugging.Database do
       Functions are allowlisted: aggregates, window, date/time, JSON, array, numeric and text \
       functions that keep values recognisable (lower, trim, substring, concat, ...); others, \
       such as reverse or encode, also in attribute notation (`(name).reverse`), and casts to \
-      bytea are refused. lower, upper and initcap work in WHERE, JOIN, GROUP BY and ORDER BY \
+      bytea are refused, and the xml type and XML expressions are not available. \
+      lower, upper and initcap work in WHERE, JOIN, GROUP BY and ORDER BY \
       but not in the select list, FROM functions or VALUES.
       """
 

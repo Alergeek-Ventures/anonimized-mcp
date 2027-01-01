@@ -116,6 +116,112 @@ defmodule AnonimizedMcp.Gateway.StatementTest do
            ) =~ "xmltable()"
   end
 
+  test "refuses the xml type in every written form, wherever it appears" do
+    for sql <- [
+          "SELECT '<a/>'::xml FROM users",
+          "SELECT CAST(name AS xml) FROM users",
+          "SELECT CAST(name AS pg_catalog.xml) FROM users",
+          "SELECT xml '<a/>' FROM users",
+          ~s(SELECT '<a/>'::"XML" FROM users),
+          "SELECT ARRAY['<a/>']::xml[] FROM users",
+          "SELECT CAST(ARRAY['<a/>'] AS xml[]) FROM users",
+          "SELECT * FROM json_to_record('{}') AS x(a xml)",
+          "SELECT * FROM json_to_record('{}') AS x(a pg_catalog.xml[])",
+          "WITH c AS (SELECT '<a/>'::xml AS x FROM users) SELECT x FROM c",
+          "SELECT id FROM users WHERE name = '<a/>'::xml",
+          "SELECT (SELECT '<a/>'::xml FROM users)",
+          "VALUES (CAST('<a/>' AS xml))",
+          "EXPLAIN SELECT '<a/>'::xml FROM users",
+          "SELECT CASE WHEN true THEN '<a/>'::xml END FROM users",
+          "SELECT length(('<a/>'::xml)::text) FROM users"
+        ] do
+      assert refused(sql) =~ "xml type is not available", sql
+    end
+  end
+
+  test "refuses types the source builds on xml" do
+    names =
+      Map.put(
+        @names,
+        :xml_types,
+        MapSet.new([{"public", "doc_xml"}, {"public", "comp_xml"}])
+      )
+
+    for sql <- [
+          "SELECT '<a/>'::doc_xml FROM users",
+          "SELECT CAST(name AS public.comp_xml) FROM users",
+          "SELECT * FROM json_to_record('{}') AS x(a doc_xml)"
+        ] do
+      assert {:error, message} = Statement.parse(sql, names)
+      assert message =~ "xml type is not available", sql
+    end
+
+    assert {:ok, _} = Statement.parse("SELECT name::text FROM users", names)
+  end
+
+  test "keeps unrelated types that share a name with a type built on xml" do
+    names = Map.put(@names, :xml_types, MapSet.new([{"archive", "code"}]))
+
+    # The same name in another schema, and a quoted name containing a dot,
+    # are different types than the one in the source.
+    assert {:ok, _} = Statement.parse("SELECT 'abc'::public.code FROM users", names)
+    assert {:ok, _} = Statement.parse(~s(SELECT 'abc'::"archive.code" FROM users), names)
+
+    assert {:error, _} = Statement.parse("SELECT 'abc'::archive.code FROM users", names)
+    assert {:error, _} = Statement.parse("SELECT 'abc'::code FROM users", names)
+  end
+
+  test "refuses XML expressions, which are not function calls" do
+    for sql <- [
+          "SELECT xmlparse(document '<a/>') FROM users",
+          "SELECT xmlparse(content '<a/>') FROM users",
+          "SELECT xmlelement(name a, xmlattributes('x' AS y)) FROM users",
+          "SELECT xmlforest('x' AS a) FROM users",
+          "SELECT xmlpi(name p, 'x') FROM users",
+          "SELECT xmlroot(name, version 1) FROM users",
+          "SELECT xmlconcat(name) FROM users",
+          "SELECT xmlserialize(document name AS text) FROM users",
+          "SELECT name IS DOCUMENT FROM users",
+          "WITH c AS (SELECT xmlparse(document '<a/>') AS x FROM users) SELECT x FROM c"
+        ] do
+      assert refused(sql) =~ "XML expressions are not available", sql
+    end
+  end
+
+  test "refuses XML functions and functions that read files, the network or raster data" do
+    for sql <- [
+          "SELECT xmlcomment('x') FROM users",
+          "SELECT xmlagg(name) FROM users",
+          "SELECT xpath('/a', name) FROM users",
+          "SELECT xpath_exists('/a', name) FROM users",
+          "SELECT xml_is_well_formed(name) FROM users",
+          "SELECT table_to_xml('users', true, false, '') FROM users",
+          "SELECT query_to_xml('select 1', true, false, '') FROM users",
+          "SELECT lo_import('/etc/passwd') FROM users",
+          "SELECT pg_read_file('/x') FROM users",
+          "SELECT * FROM dblink('dbname=x', 'select 1') AS d(a int)",
+          "SELECT st_geomfromgml('<gml/>') FROM users",
+          "SELECT st_geomfromkml('<kml/>') FROM users",
+          "SELECT st_fromgdalraster('GTiff', 'x') FROM users"
+        ] do
+      assert refused(sql) =~ "is not available", sql
+    end
+
+    assert refused("COPY users TO STDOUT") =~ "Only SELECT and EXPLAIN"
+    assert refused("SELECT xmlexists('/a' PASSING name) FROM users") =~ "not available"
+  end
+
+  test "keeps text that merely looks like markup" do
+    for sql <- [
+          "SELECT '<a/>'::text FROM users",
+          "SELECT CAST(name AS text) FROM users",
+          "SELECT 'xml'::text FROM users WHERE name = 'xml'",
+          "SELECT * FROM json_to_record('{\"a\":\"<a/>\"}') AS x(a text)"
+        ] do
+      assert {:ok, _} = parse(sql), sql
+    end
+  end
+
   test "refuses planner statistics and anything but one SELECT or EXPLAIN" do
     assert refused("SELECT * FROM pg_stats") =~ "pg_stats exposes sample column values"
     assert refused("DELETE FROM users") =~ "Only SELECT and EXPLAIN"

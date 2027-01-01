@@ -49,7 +49,28 @@ defmodule AnonimizedMcp.Sources.Catalog do
   SELECT 'function', proname::text FROM pg_proc
   """
 
-  @type names :: %{columns: MapSet.t(String.t()), functions: MapSet.t(String.t())}
+  @type names :: %{
+          columns: MapSet.t(String.t()),
+          functions: MapSet.t(String.t()),
+          xml_types: MapSet.t({String.t(), String.t()})
+        }
+
+  # Every type built on the xml type: domains over it, arrays of either, and
+  # composites with such a field (142 is the fixed oid of xml). Schema and
+  # name stay separate, so a quoted name containing a dot cannot collide.
+  @xml_types_sql """
+  WITH RECURSIVE xml_oids(oid) AS (
+    SELECT CAST(142 AS oid)
+    UNION
+    SELECT t.oid FROM pg_type t JOIN xml_oids x ON
+      t.typbasetype = x.oid OR t.typelem = x.oid OR
+      EXISTS (SELECT 1 FROM pg_attribute a
+              WHERE a.attrelid = t.typrelid AND a.atttypid = x.oid AND NOT a.attisdropped)
+  )
+  SELECT n.nspname, t.typname
+  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+  WHERE t.oid IN (SELECT oid FROM xml_oids)
+  """
 
   @doc """
   Returns the column and function names of `source`, so the gateway can tell
@@ -64,16 +85,26 @@ defmodule AnonimizedMcp.Sources.Catalog do
         {:ok, names}
 
       _ ->
-        with {:ok, result} <- Postgrex.query(Sources.connection(source), @names_sql, []) do
+        with {:ok, result} <- Postgrex.query(Sources.connection(source), @names_sql, []),
+             {:ok, xml_types} <-
+               Postgrex.query(Sources.connection(source), @xml_types_sql, []) do
           names =
             Enum.reduce(
               result.rows,
-              %{columns: MapSet.new(), functions: MapSet.new()},
+              %{columns: MapSet.new(), functions: MapSet.new(), xml_types: MapSet.new()},
               fn
                 ["column", n], acc -> Map.update!(acc, :columns, &MapSet.put(&1, n))
                 ["function", n], acc -> Map.update!(acc, :functions, &MapSet.put(&1, n))
               end
             )
+
+          names = %{
+            names
+            | xml_types:
+                Enum.reduce(xml_types.rows, names.xml_types, fn [schema, type], acc ->
+                  MapSet.put(acc, {schema, type})
+                end)
+          }
 
           :persistent_term.put({__MODULE__, name, :names}, {now, names})
           {:ok, names}
