@@ -250,4 +250,43 @@ defmodule AnonimizedMcp.Masking.PatternsTest do
       end
     end
   end
+
+  test "a label covers its whole segment, whole label words only" do
+    # A bracketed label after a VIN does not lose it to the next line.
+    assert [{0, 17, "ID"}, {24, 9, "ID"}] =
+             Patterns.spans("1hgcm82633a004352 (VIN)\nWA\u00A012345 (nr rej.)")
+
+    # A label before a list covers every plate in the segment.
+    assert [{8, 9, "ID"}, {19, 7, "ID"}] =
+             Patterns.spans("nr rej. WA\u00A012345, kr54321")
+
+    assert [{8, 8, "ID"}, {18, 7, "ID"}] = Patterns.spans("nr rej. WA 12345, kr54321")
+
+    assert [{22, 7, "ID"}, {31, 7, "ID"}, {41, 7, "ID"}] =
+             Patterns.spans("numery rejestracyjne: wa12345, kr54321 i po98765")
+
+    # A plate after a conjunction is not swallowed by the word before it.
+    assert [{0, 8, "ID"}, {14, 5, "ID"}] = Patterns.spans("WA 12345 LUB\u00A0W0KOT")
+
+    # A label in the next segment does not reach back across the semicolon.
+    assert [{32, 8, "ID"}] = Patterns.spans("kod: po12345; nr rejestracyjny: WA 12345")
+  end
+
+  test "segment lists stay ended and ignore other kinds in between" do
+    # A broken list does not restart after the token that broke it.
+    assert [{5, 7, "ID"}] = Patterns.spans("rej. wa12345 kod kr54321, po98765")
+    # A bracketed label covers only the candidate right before it,
+    # whatever its kind; a VIN inside a plate list does not break it.
+    assert [] = Patterns.spans("1hgcm82633a004352 wa12345 (VIN)")
+
+    assert [{5, 7, "ID"}, {33, 7, "ID"}] =
+             Patterns.spans("rej. wa12345, 1hgcm82633a004352, kr54321")
+
+    # A rejected letter+digit head that is no real mark hides nothing.
+    assert [{3, 5, "ID"}] = Patterns.spans("H0 W0KOT")
+    assert [] = Patterns.spans("W0 A1BCD")
+    # Label words end at digits too, and a carriage return ends a segment.
+    assert [] = Patterns.spans("rejestracyjny123 kr54321")
+    assert [] = Patterns.spans("rej.\rkr54321")
+  end
 end
