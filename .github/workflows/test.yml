@@ -1,0 +1,53 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: docker.io/library/postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+
+    # The same builder image the container build uses, so Ortex builds its
+    # ONNX Runtime NIF the same way (cargo works on glibc, not Alpine).
+    container:
+      image: docker.io/hexpm/elixir:1.20.5-erlang-29.2.1-debian-trixie-20261218-slim@sha256:c371debfc69922b7effc240b8bf86b8a012c8b8c7edc2279ab3b426f3d867d25
+
+    env:
+      # config/test.exs defaults to localhost:5455 (the compose database);
+      # the service container is on the same Docker network as this job.
+      PGHOST: postgres
+      PGPORT: "5432"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the Rust toolchain for the Ortex NIF
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential git ca-certificates cargo
+          rm -rf /var/lib/apt/lists/*
+
+      - run: mix local.hex --force && mix local.rebar --force
+
+      - run: mix deps.get
+
+      # Starts the application, which downloads the pinned NER model
+      # (public, SHA-256 checked by the app) on first use.
+      - run: mix test
