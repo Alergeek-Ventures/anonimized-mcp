@@ -66,7 +66,7 @@ defmodule AnonimizedMcp.MaskingTest do
       assert len == byte_size(text), text
     end
 
-    assert [] = Patterns.spans("DE12345 SE1234 version FR2")
+    assert [] = Patterns.spans("DE1234 SE1234 version FR2")
   end
 
   test "digit patterns need a valid checksum" do

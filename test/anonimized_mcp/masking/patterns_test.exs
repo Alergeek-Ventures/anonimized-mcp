@@ -87,4 +87,25 @@ defmodule AnonimizedMcp.Masking.PatternsTest do
     refute Identifiers.passport?("CC8999486")
     refute Identifiers.passport?("C17999486")
   end
+
+  test "masks Polish plates and VINs whole, whatever surrounds them" do
+    for text <-
+          ~w(WA12345 KR7XY12 WPIA123) ++
+            ["WA 12345", "KR 7XY12", "WPI A123", "GD 5K7P9", "PO 9AB12"] do
+      assert [{0, len, "ID"}] = Patterns.spans(text), text
+      assert len == byte_size(text), text
+    end
+
+    assert [{8, 8, "ID"}] = Patterns.spans("nr rej. KR 7XY12")
+    assert [{0, 17, "ID"}] = Patterns.spans("1HGCM82633A004352")
+    assert [{11, 17, "ID"}] = Patterns.spans("numer VIN: 1HGCM82633A004352")
+    assert [] = Patterns.spans("ORD1234 FV/2024/03/117 DE1234 SE1234 FR2 WA1234")
+  end
+
+  test "plates and VINs do not mask inside UUIDs, random tokens or VAT numbers" do
+    assert [] = Patterns.spans("DEF12345-2fa1-41d2-883f-0016d3cca427")
+    assert [{0, 29, :secret}] = Patterns.spans("aBcDeFgHiJ_WA12345_kLmNoPqRsT")
+    assert [{0, 7, "TAX_ID"}] = Patterns.spans("RO12345")
+    assert [] = Patterns.spans("PLN 12345.67 ORD12345 ABCDEF123456789AB")
+  end
 end

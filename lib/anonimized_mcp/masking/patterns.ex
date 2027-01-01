@@ -2,7 +2,8 @@ defmodule AnonimizedMcp.Masking.Patterns do
   @moduledoc """
   Finds personal data and credentials that have a fixed shape: e-mails,
   profile links, phone numbers, IBAN/NRB, payment cards, NIP and EU VAT
-  numbers, PESEL, REGON, ID card and passport numbers, IP addresses,
+  numbers, PESEL, REGON, ID card and passport numbers, Polish vehicle
+  plates and VINs, IP addresses,
   password hashes, JWTs and long random tokens; also street lines with a
   `ul.`/`al.` prefix and lines naming health care. Digit-based identifiers only
   count when their checksum holds, so amounts, dates and record numbers stay
@@ -55,6 +56,21 @@ defmodule AnonimizedMcp.Masking.Patterns do
     # A sole trader's number can be their personal number.
     {"TAX_ID",
      ~r/(?<![\w-])(?:AT ?U\d{8}|BE ?[01]\d{9}|BG ?\d{9,10}|CY ?\d{8}[A-Z]|CZ ?\d{8,10}|DE ?\d{9}|DK ?\d{8}|EE ?\d{9}|EL ?\d{9}|ES ?[A-Z0-9]\d{7}[A-Z0-9]|FI ?\d{8}|FR ?[A-Z0-9]{2}\d{9}|HR ?\d{11}|HU ?\d{8}|IE ?\d[A-Z0-9+*]\d{5}[A-Z]{1,2}|IT ?\d{11}|LT ?(?:\d{9}|\d{12})|LU ?\d{8}|LV ?\d{11}|MT ?\d{8}|NL ?\d{9}B\d{2}|PT ?\d{9}|RO ?\d{2,10}|SE ?\d{12}|SI ?\d{8}|SK ?\d{10}|XI ?\d{9}(?:\d{3})?|GB ?\d{9}(?:\d{3})?|CHE[ -]?\d{3}\.?\d{3}\.?\d{3})(?![\w-])/,
+     nil},
+    # Polish vehicle plates (WA 12345, KR7XY12, WPI A123): the model often
+    # labels only part of a plate or misses it whole in a short cell, so the
+    # fixed shape is masked here. The full tail keeps short codes (SE1234)
+    # and invoice numbers (ORD1234) readable. Boundaries also exclude `-`
+    # and `_`, so a UUID segment or a random token containing a plate shape
+    # keeps its whole-token detection. After the VAT pattern above, so a
+    # number both shapes fit (RO12345) keeps its TAX_ID type.
+    {"ID",
+     ~r/(?<![\p{L}0-9_-])[BCDEFGKLNOPRSTWZ](?:[A-Z] ?\d[A-Z0-9]{4}|[A-Z]{2} ?(?=[A-Z0-9]{0,3}[A-Z])(?=[A-Z0-9]{0,3}\d)[A-Z0-9]{4})(?![\p{L}0-9_-])/u,
+     nil},
+    # VINs (1HGCM82633A004352): 17 characters, no I, O or Q (ISO 3779), the
+    # last four numeric, with at least one letter so plain numbers stay.
+    {"ID",
+     ~r/(?<![\p{L}0-9_-])(?=[A-HJ-NPR-Z0-9]*[A-Z])[A-HJ-NPR-Z0-9]{13}\d{4}(?![\p{L}0-9_-])/u,
      nil},
     {"IP", ~r/\b(?:\d{1,3}\.){3}\d{1,3}\b/, :ipv4},
     # IPv6, also compressed (2a02:a311:4c3::1). At least three groups, so

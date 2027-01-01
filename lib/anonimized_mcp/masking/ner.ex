@@ -64,7 +64,7 @@ defmodule AnonimizedMcp.Masking.Ner do
   # characters starting with a digit (WA 12345, KR 7XY12) or, after a
   # three-letter code, four mixing letters and digits (WPI A123). ORD1234 and
   # FV/2024/03/117 do not fit.
-  @plate ~r/^[BCDEFGKLNOPRSTWZ](?:[A-Z] ?\d[A-Z0-9]{4}|[A-Z]{2} ?(?:\d[A-Z0-9]{4}|(?=[A-Z0-9]{0,3}[A-Z])(?=[A-Z0-9]{0,3}\d)[A-Z0-9]{4}))$/
+  @plate ~r/^[BCDEFGKLNOPRSTWZ](?:[A-Z] ?\d[A-Z0-9]{4}|[A-Z]{2} ?(?=[A-Z0-9]{0,3}[A-Z])(?=[A-Z0-9]{0,3}\d)[A-Z0-9]{4})$/
 
   @word ~r/[^\s,;|"<>()\[\]{}*^]+/u
   @edges ~r/^[(\[{<"'«„]*(.*?)[)\]}>"'».,;:!?]*$/su
