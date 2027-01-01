@@ -1,10 +1,166 @@
 defmodule AnonimizedMcp.Masking.Identifiers do
   @moduledoc """
   Checksum validation for Polish identifiers (NIP, PESEL, REGON, ID card and
-  passport numbers), IBAN/NRB account numbers and payment cards. Detectors
+  passport numbers), IBAN/NRB account numbers, payment cards, and the
+  fixed-shape checks for Polish vehicle plates and VINs. Detectors
   use it to tell real identifiers from arbitrary digit runs, and value checks
   use it to report validity without the value.
   """
+
+  # Polish plate distinguishing marks (full voivodeship + powiat codes) from
+  # the annexed table in the Regulation of the Minister of Infrastructure of
+  # 8 November 2024 on vehicle registration and marking (Dz.U. 2024 poz. 1709,
+  # załącznik nr 13), with the column-5 additions of Dz.U. 2025 poz. 939 and
+  # Dz.U. 2026 poz. 891: 689 codes. A real prefix is what tells a plate from
+  # an invoice or order number of the same shape (FV, ORD and PLN are not
+  # codes; PO and WZ are, and are masked as plates).
+  @distinguishers MapSet.new(~w(
+    AA AB ABR ACI AD AE AF AG AGM AGR AGS AH AI AJ
+    AK AKZ AL ALI ALS AM AMA AML AN AND AO AOR AOS AOT
+    AP APA API APL APN APP APR APS APU APW APX APY APZ AR
+    ARA AS ASC ASE ASI ASK ASZ AT AU AV AW AWE AWL AWY
+    AX AY AZ AZU AZW AZY BAU BBI BGR BHA BI BIA BIB BKL
+    BL BLM BMN BS BSE BSI BSK BSU BWM BZA CAL CB CBC CBR
+    CBY CCE CCH CCM CG CGD CGR CIN CLI CMG CNA CRA CRY CSE
+    CSW CT CTR CTU CW CWA CWL CZN DB DBA DBL DDZ DGL DGR
+    DJ DJA DJE DKA DKL DL DLB DLE DLU DLW DMI DOA DOL DPL
+    DSR DST DSW DTR DW DWL DWR DWW DX DZA DZG DZL EBE EBR
+    ED EKU EL ELA ELC ELE ELW EOP EP EPA EPD EPI EPJ ERA
+    ERW ES ESI ESK ETM EWE EWI EZD EZG FG FGW FKR FMI FNW
+    FSD FSL FSU FSW FWS FZ FZA FZG FZI GA GBY GCH GCZ GD
+    GDA GKA GKS GKW GKY GKZ GLE GMB GND GPU GS GSL GSP GST
+    GSZ GTC GWE GWO IB IBE IBI IBL IBN IC ICI ICN ICZ ID
+    IE IG IGL IH II IJ IJZ IK IKL IL ILU IM IMI IMY
+    IO IPI IPS IR IRB IRC IRS IT ITA ITN ITR IW IWD IWZ
+    IY IZ IZA IZO IZY JBA JBC JBR JCH JDA JGR JK JLI JMI
+    JMY JN JNS JNT JOL JOS JPR JR JRA JRK JSU JT JTA JTT
+    JWA JWI KBA KBC KBR KCH KDA KGR KK KLI KMI KMY KN KNS
+    KNT KOL KOS KPR KR KRA KRK KSU KT KTA KTT KWA KWI LB
+    LBI LBL LC LCH LHR LJA LKR LKS LLB LLE LLU LOP LPA LPU
+    LRA LRY LSW LTM LU LUB LVB LWL LZ LZA MA MCH MCT MGN
+    MGO MGS MJA MK MKA MKE MKL MKN MKO MKR MKS ML MLE MMI
+    MN MNT MO MOB MOS MOT MOZ MP MPL MRA MSE MSL MSR MSZ
+    MTU MWA MWL MWR MX MY MZ MZL NBA NBR NDZ NE NEB NEL
+    NGI NGO NIL NKE NLI NMR NNI NNM NO NOE NOL NOP NOS NOT
+    NOX NOZ NPI NSZ NWE OB OGL OK OKL OKR ONA ONX ONY OOL
+    OP OPO OPR OST PA PCH PCT PGN PGO PGS PJA PK PKA PKE
+    PKL PKN PKO PKR PKS PL PLE PMI PN PNT PO POB POS POT
+    POZ PP PPL PRA PSE PSL PSR PSZ PTU PWA PWL PWR PX PY
+    PZ PZL RBI RBR RDE RJA RJS RK RKL RKR RLA RLE RLS RLU
+    RMI RNI RP RPR RPZ RRS RSA RSR RST RT RTA RZ RZE RZR
+    RZZ SB SBE SBI SBL SBN SC SCI SCN SCZ SD SE SG SGL
+    SH SI SJ SJZ SK SKL SL SLU SM SMI SMY SO SPI SPS
+    SR SRB SRC SRS ST STA STN STR SW SWD SWZ SY SZ SZA
+    SZO SZY TBU TJE TK TKA TKC TKI TKM TKN TKP TLW TOP TOS
+    TPI TSA TSK TST TSZ VB VBA VBL VDZ VGL VGR VJ VJA VJE
+    VKA VKL VL VLB VLE VLU VLW VMI VOA VOL VPL VSR VST VSW
+    VTR VW VWL VWR VWW VX VZA VZG VZL WA WB WBR WCI WD
+    WE WF WG WGM WGR WGS WH WI WJ WK WKZ WL WLI WLS
+    WM WMA WML WN WND WO WOR WOS WOT WP WPA WPI WPL WPN
+    WPP WPR WPS WPU WPW WPX WPY WPZ WR WRA WS WSC WSE WSI
+    WSK WSZ WT WU WV WW WWE WWL WWY WX WY WZ WZU WZW
+    WZY XA XBY XCH XCZ XD XDA XKA XKS XKW XKY XKZ XLE XMB
+    XND XPU XS XSL XSP XST XSZ XTC XWE XWO YBI YBR YDE YJA
+    YJS YK YKL YKR YLA YLE YLS YLU YMI YNI YP YPR YPZ YRS
+    YSA YSR YST YT YTA YZ YZE YZR YZZ ZBI ZCH ZDR ZGL ZGR
+    ZGY ZK ZKA ZKL ZKO ZLO ZMY ZPL ZPY ZS ZSD ZSL ZST ZSW
+    ZSZ ZWA ZZ
+  ))
+
+  @voivodeship_letters ~w(A B C D E F G I J K L M N O P R S T V W X Y Z)
+
+  @doc """
+  Returns whether `value` is a Polish vehicle plate with a real
+  distinguishing mark: a two-letter code plus a five-character serial
+  starting with a digit (`WA 12345`, `KR 7XY12`), a three-letter code plus a
+  four- or five-character serial mixing letters and digits (`WPI A123`,
+  `WPI 12345`), or an individualized plate (voivodeship letter and digit,
+  then a serial starting with a letter: `W0 AUTO1`). Spaces and hyphens
+  between the mark and the serial are ignored.
+  """
+  @spec plate?(String.t()) :: boolean()
+  def plate?(value) do
+    compact = value |> String.upcase() |> String.replace(~r/[\s-]/, "")
+
+    cond do
+      Regex.match?(~r/^[A-Z]{2}\d[A-Z0-9]{4}$/, compact) ->
+        MapSet.member?(@distinguishers, String.slice(compact, 0, 2))
+
+      Regex.match?(~r/^[A-Z]{3}[A-Z0-9]{4}$/, compact) ->
+        tail = String.slice(compact, 3..-1//1)
+
+        MapSet.member?(@distinguishers, String.slice(compact, 0, 3)) and
+          Regex.match?(~r/[A-Z]/, tail) and Regex.match?(~r/\d/, tail)
+
+      Regex.match?(~r/^[A-Z]{3}\d[A-Z0-9]{4}$/, compact) ->
+        MapSet.member?(@distinguishers, String.slice(compact, 0, 3))
+
+      # Individual plates (section 30(2)(4) of the regulation): the
+      # voivodeship mark is a letter and a digit, then 3-5 letters, of
+      # which at most the last two may be digits.
+      Regex.match?(~r/^[A-Z]\d[A-Z][A-Z0-9]{2,4}$/, compact) ->
+        String.first(compact) in @voivodeship_letters and
+          digit_count(String.slice(compact, 2..-1//1)) <= 2
+
+      true ->
+        false
+    end
+  end
+
+  defp digit_count(value), do: value |> String.to_charlist() |> Enum.count(&(&1 in ?0..?9))
+
+  @vin_weights [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2]
+
+  @vin_values %{
+    ?A => 1,
+    ?B => 2,
+    ?C => 3,
+    ?D => 4,
+    ?E => 5,
+    ?F => 6,
+    ?G => 7,
+    ?H => 8,
+    ?J => 1,
+    ?K => 2,
+    ?L => 3,
+    ?M => 4,
+    ?N => 5,
+    ?P => 7,
+    ?R => 9,
+    ?S => 2,
+    ?T => 3,
+    ?U => 4,
+    ?V => 5,
+    ?W => 6,
+    ?X => 7,
+    ?Y => 8,
+    ?Z => 9
+  }
+
+  @doc """
+  Returns whether `value` is a VIN (ISO 3779): 17 characters without I, O or
+  Q, with at least one letter and one digit, and either a numeric serial
+  tail (the last four characters) or a valid check digit at position 9.
+  """
+  @spec vin?(String.t()) :: boolean()
+  def vin?(value) do
+    compact = value |> String.trim() |> String.upcase()
+
+    String.match?(compact, ~r/^[A-HJ-NPR-Z0-9]{17}$/) and
+      Regex.match?(~r/[A-Z]/, compact) and Regex.match?(~r/\d/, compact) and
+      (String.match?(compact, ~r/\d{4}$/) or vin_check_digit?(compact))
+  end
+
+  defp vin_check_digit?(compact) do
+    sum =
+      compact
+      |> String.to_charlist()
+      |> Enum.zip(@vin_weights)
+      |> Enum.reduce(0, fn {c, w}, acc -> acc + Map.get(@vin_values, c, c - ?0) * w end)
+
+    expected = if rem(sum, 11) == 10, do: "X", else: Integer.to_string(rem(sum, 11))
+    String.at(compact, 8) == expected
+  end
 
   @doc "Returns whether `value` is a NIP with a valid checksum (digits only, optional PL prefix)."
   @spec nip?(String.t()) :: boolean()

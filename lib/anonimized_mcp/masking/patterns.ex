@@ -57,16 +57,19 @@ defmodule AnonimizedMcp.Masking.Patterns do
     {"TAX_ID",
      ~r/(?<![\w-])(?:AT ?U\d{8}|BE ?[01]\d{9}|BG ?\d{9,10}|CY ?\d{8}[A-Z]|CZ ?\d{8,10}|DE ?\d{9}|DK ?\d{8}|EE ?\d{9}|EL ?\d{9}|ES ?[A-Z0-9]\d{7}[A-Z0-9]|FI ?\d{8}|FR ?[A-Z0-9]{2}\d{9}|HR ?\d{11}|HU ?\d{8}|IE ?\d[A-Z0-9+*]\d{5}[A-Z]{1,2}|IT ?\d{11}|LT ?(?:\d{9}|\d{12})|LU ?\d{8}|LV ?\d{11}|MT ?\d{8}|NL ?\d{9}B\d{2}|PT ?\d{9}|RO ?\d{2,10}|SE ?\d{12}|SI ?\d{8}|SK ?\d{10}|XI ?\d{9}(?:\d{3})?|GB ?\d{9}(?:\d{3})?|CHE[ -]?\d{3}\.?\d{3}\.?\d{3})(?![\w-])/,
      nil},
-    # Polish vehicle plates (WA 12345, KR7XY12, WPI A123): the model often
-    # labels only part of a plate or misses it whole in a short cell, so the
-    # fixed shape is masked here. The full tail keeps short codes (SE1234)
-    # and invoice numbers (ORD1234) readable. Boundaries also exclude `-`
-    # and `_`, so a UUID segment or a random token containing a plate shape
-    # keeps its whole-token detection. After the VAT pattern above, so a
-    # number both shapes fit (RO12345) keeps its TAX_ID type.
+    # Polish vehicle plates (WA 12345, KR7XY12, WPI A123, WPI 12345,
+    # W0 AUTO1): the model often labels only part of a plate or misses it
+    # whole in a short cell, so the fixed shape is masked here, with the
+    # distinguishing mark checked against the official table
+    # (Identifiers.plate?/1): FV, ORD and PLN prefixes and short codes
+    # (SE1234) stay readable, while real codes that also read as accounting
+    # prefixes (PO, WZ) are masked. Boundaries also exclude `-` and `_`, so
+    # a UUID segment or a random token containing a plate shape keeps its
+    # whole-token detection. After the VAT pattern above, so a number both
+    # shapes fit (RO12345) keeps its TAX_ID type.
     {"ID",
-     ~r/(?<![\p{L}0-9_-])[BCDEFGKLNOPRSTWZ](?:[A-Z] ?\d[A-Z0-9]{4}|[A-Z]{2} ?(?=[A-Z0-9]{0,3}[A-Z])(?=[A-Z0-9]{0,3}\d)[A-Z0-9]{4})(?![\p{L}0-9_-])/u,
-     nil},
+     ~r/(?<![\p{L}0-9_-])(?:[A-Z]{3}(?:-| {1,2})?[A-Z0-9]{4,5}|[A-Z]{2}(?:-| {1,2})?\d[A-Z0-9]{4}|[A-Z]\d(?:-| {1,2})?[A-Z][A-Z0-9]{2,4})(?![\p{L}0-9_-])/u,
+     :plate},
     # VINs (1HGCM82633A004352): 17 characters, no I, O or Q (ISO 3779), the
     # last four numeric, with at least one letter so plain numbers stay.
     {"ID",
@@ -94,12 +97,14 @@ defmodule AnonimizedMcp.Masking.Patterns do
   @doc "Returns non-overlapping spans in `text`, as byte offsets, ordered by position."
   @spec spans(String.t()) :: [span()]
   def spans(text) do
-    @patterns
-    |> Enum.flat_map(fn {type, regex, check} ->
-      for [{start, len}] <- Regex.scan(regex, text, return: :index),
-          valid?(check, binary_part(text, start, len)),
-          do: {start, len, type}
-    end)
+    # A whole secret token wins over a plate or VIN shape inside it.
+    ((@patterns
+      |> Enum.flat_map(fn {type, regex, check} ->
+        for [{start, len}] <- Regex.scan(regex, text, return: :index),
+            valid?(check, binary_part(text, start, len)),
+            do: {start, len, type}
+      end)) ++ context_spans(text))
+    |> Enum.sort_by(fn {_s, _l, type} -> if type == :secret, do: 0, else: 1 end)
     |> Enum.reduce([], fn {start, len, _} = span, kept ->
       if Enum.any?(kept, fn {s, l, _} -> start < s + l and s < start + len end),
         do: kept,
@@ -121,12 +126,62 @@ defmodule AnonimizedMcp.Masking.Patterns do
     do: match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(value)))
 
   defp valid?(:not_uuid, value), do: not Regex.match?(@uuid, value)
+  defp valid?(:plate, value), do: Identifiers.plate?(value)
 
   defp valid?(:phone_digits, value),
     do: (value |> String.replace(~r/\D/, "") |> byte_size()) in 8..15
 
   defp valid?(:ipv4, value),
     do: value |> String.split(".") |> Enum.all?(&(String.to_integer(&1) < 256))
+
+  # Lower-case plates and VINs without a numeric tail are only masked next
+  # to words that name them, so ordinary lower-case tokens stay readable.
+  @plate_context ~r/(?<![\p{L}0-9])(?:rej(?![\p{L}0-9])|tablic|pojazd)/iu
+  @vin_context ~r/(?<![\p{L}0-9])(?:vin(?![\p{L}0-9])|nadwozi)/iu
+
+  defp context_spans(text) do
+    plates =
+      for [{start, len}] <-
+            Regex.scan(
+              ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:-| {1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:-| {1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:-| {1,2})?[A-Za-z][A-Za-z0-9]{2,4})(?![\p{L}0-9_-])/u,
+              text,
+              return: :index
+            ),
+          value = binary_part(text, start, len),
+          Identifiers.plate?(value),
+          near?(text, start, len, @plate_context),
+          do: {start, len, "ID"}
+
+    vins =
+      for [{start, len}] <-
+            Regex.scan(~r/(?<![\p{L}0-9_-])[A-Za-z0-9]{17}(?![\p{L}0-9_-])/u, text,
+              return: :index
+            ),
+          value = binary_part(text, start, len),
+          vin_shaped?(value),
+          (value == String.upcase(value) and Identifiers.vin?(value)) or
+            near?(text, start, len, @vin_context),
+          do: {start, len, "ID"}
+
+    plates ++ vins
+  end
+
+  defp vin_shaped?(value) do
+    upcased = String.upcase(value)
+
+    String.match?(upcased, ~r/^[A-HJ-NPR-Z0-9]{17}$/) and
+      Regex.match?(~r/[A-Z]/, upcased) and Regex.match?(~r/\d/, upcased)
+  end
+
+  @spec near?(String.t(), non_neg_integer(), non_neg_integer(), Regex.t()) :: boolean()
+  defp near?(text, start, len, trigger) do
+    before = text |> binary_part(0, start) |> String.slice(-32..-1//1)
+
+    after_text =
+      text |> binary_part(start + len, byte_size(text) - start - len) |> String.slice(0, 32)
+
+    Regex.match?(trigger, before) or Regex.match?(trigger, after_text)
+  end
 
   # Migration versions and other timestamps (20241018120000) are 14 digits
   # too; a REGON that also reads as a date and time is rare.

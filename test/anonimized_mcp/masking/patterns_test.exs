@@ -108,4 +108,57 @@ defmodule AnonimizedMcp.Masking.PatternsTest do
     assert [{0, 7, "TAX_ID"}] = Patterns.spans("RO12345")
     assert [] = Patterns.spans("PLN 12345.67 ORD12345 ABCDEF123456789AB")
   end
+
+  test "plates need a real distinguishing mark; separators and lower case by context" do
+    for text <- [
+          "WPI 12345",
+          "WPI 1234A",
+          "WPI 123AB",
+          "WA-12345",
+          "WA  12345",
+          "KR-7XY12",
+          "PO 12345",
+          "WZ 12345",
+          "W0 AUTO1",
+          "W0AUTO1"
+        ] do
+      assert [{0, len, "ID"}] = Patterns.spans(text), text
+      assert len == byte_size(text), text
+    end
+
+    # FV, ORD and PLN are not distinguishing marks; DE is not one either.
+    assert [] = Patterns.spans("FV 12345/2026 PLN 12345.67 ORD12345 DE12345 SE1234")
+    # Lower-case plates count next to the words that name them.
+    assert [{8, 7, "ID"}] = Patterns.spans("nr rej. kr7xy12")
+    assert [{7, 7, "ID"}] = Patterns.spans("pojazd wa12345")
+    assert [] = Patterns.spans("kr7xy12")
+  end
+
+  test "VINs with a check digit or by the word VIN, also lower-case" do
+    # Letter ending, valid check digit at position 9.
+    assert [{0, 17, "ID"}] = Patterns.spans("1HGCM82623A00435X")
+    assert [{4, 17, "ID"}] = Patterns.spans("vin 1hgcm82633a00435x")
+    assert [] = Patterns.spans("1HGCM82633A00435X")
+  end
+
+  test "review regressions: individual plates, secret priority, VIN case, context words" do
+    for text <- ["W0 KOT", "W0 AUTO", "W0 ANNA", "W0 ABC12", "W0 AUTO1"] do
+      assert [{0, len, "ID"}] = Patterns.spans(text), text
+      assert len == byte_size(text), text
+    end
+
+    assert [] = Patterns.spans("STARTER1")
+    assert [] = Patterns.spans("KRA 2024")
+
+    secret = "aBcDeFgHiJ+WPI-12345+kLmNoPqRsT"
+    n = byte_size(secret)
+    assert [{0, ^n, :secret}] = Patterns.spans(secret)
+
+    assert [] = Patterns.spans("1hgcm82633a004352")
+    assert [{4, 17, "ID"}] = Patterns.spans("vin 1hgcm82633a004352")
+    assert [] = Patterns.spans("rejected kr7xy12")
+    assert [] = Patterns.spans("saving 1hgcm82633a00435x")
+    assert [{0, 7, "ID"}] = Patterns.spans("kr7xy12 (nr rej.)")
+    assert [{0, 17, "ID"}] = Patterns.spans("1hgcm82633a00435x (VIN)")
+  end
 end
