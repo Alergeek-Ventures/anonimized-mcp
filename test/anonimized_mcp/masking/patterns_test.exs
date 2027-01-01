@@ -161,4 +161,29 @@ defmodule AnonimizedMcp.Masking.PatternsTest do
     assert [{0, 7, "ID"}] = Patterns.spans("kr7xy12 (nr rej.)")
     assert [{0, 17, "ID"}] = Patterns.spans("1hgcm82633a00435x (VIN)")
   end
+
+  test "second review regressions: labels, priority, digit position, cut context" do
+    # A secret inside a named sensitive line or an email address does not
+    # stop the whole line/address from being masked.
+    line = "Poradnia psychiatryczna: aBcDeFgHiJ+WPI-12345+kLmNoPqRsT"
+    n = byte_size(line)
+    assert [{0, ^n, "SENSITIVE"}] = Patterns.spans(line)
+    email = "JanKowalski123456789012345@example.com"
+    m = byte_size(email)
+    assert [{0, ^m, "EMAIL"}] = Patterns.spans(email)
+
+    # A label after one value that names the next identifier does not
+    # mask the value before it.
+    assert [{22, 8, "ID"}] = Patterns.spans("kod: po12345; nr rej. WA 12345")
+    assert [{30, 17, "ID"}] = Patterns.spans("hash: abcdef123456789ab; VIN: 1HGCM82633A004352")
+
+    # Full label forms count, look-alikes swallowed by a rejected
+    # candidate are retried, misplaced digits are not an individual plate,
+    # and a trigger cut by the context window does not count.
+    assert [{17, 7, "ID"}] = Patterns.spans("nr rejestracyjny kr7xy12")
+    assert [{7, 5, "ID"}] = Patterns.spans("nr rej w0kot")
+    assert [{4, 5, "ID"}] = Patterns.spans("KOD W0KOT")
+    assert [] = Patterns.spans("W0 A1BCD")
+    assert [] = Patterns.spans("kr7xy12" <> String.duplicate(" ", 29) <> "rejected")
+  end
 end

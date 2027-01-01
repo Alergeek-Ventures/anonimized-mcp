@@ -69,6 +69,16 @@ defmodule AnonimizedMcp.Masking.Identifiers do
 
   @voivodeship_letters ~w(A B C D E F G I J K L M N O P R S T V W X Y Z)
 
+  @doc "Returns whether `value` alone is the distinguishing prefix of a plate (a district code, or a voivodeship letter and digit)."
+  @spec plate_prefix?(String.t()) :: boolean()
+  def plate_prefix?(value) do
+    compact = value |> String.upcase() |> String.replace(~r/[\s-]/, "")
+
+    MapSet.member?(@distinguishers, compact) or
+      (Regex.match?(~r/^[A-Z]\d$/, compact) and
+         String.first(compact) in @voivodeship_letters)
+  end
+
   @doc """
   Returns whether `value` is a Polish vehicle plate with a real
   distinguishing mark: a two-letter code plus a five-character serial
@@ -97,17 +107,18 @@ defmodule AnonimizedMcp.Masking.Identifiers do
 
       # Individual plates (section 30(2)(4) of the regulation): the
       # voivodeship mark is a letter and a digit, then 3-5 letters, of
-      # which at most the last two may be digits.
-      Regex.match?(~r/^[A-Z]\d[A-Z][A-Z0-9]{2,4}$/, compact) ->
-        String.first(compact) in @voivodeship_letters and
-          digit_count(String.slice(compact, 2..-1//1)) <= 2
+      # whose digits, if any, are the last one or two
+      # characters, or a single digit followed by a final letter.
+      Regex.match?(
+        ~r/^[A-Z]\d(?:[A-Z]{3,5}|[A-Z]{2,4}\d|[A-Z]{1,3}\d[A-Z]|[A-Z]{1,3}\d{2})$/,
+        compact
+      ) ->
+        String.first(compact) in @voivodeship_letters
 
       true ->
         false
     end
   end
-
-  defp digit_count(value), do: value |> String.to_charlist() |> Enum.count(&(&1 in ?0..?9))
 
   @vin_weights [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2]
 

@@ -97,20 +97,107 @@ defmodule AnonimizedMcp.Masking.Patterns do
   @doc "Returns non-overlapping spans in `text`, as byte offsets, ordered by position."
   @spec spans(String.t()) :: [span()]
   def spans(text) do
-    # A whole secret token wins over a plate or VIN shape inside it.
     ((@patterns
       |> Enum.flat_map(fn {type, regex, check} ->
-        for [{start, len}] <- Regex.scan(regex, text, return: :index),
-            valid?(check, binary_part(text, start, len)),
-            do: {start, len, type}
+        if check == :plate do
+          scan_validated(
+            text,
+            regex,
+            fn value, start, _len -> at_boundary?(text, start) and valid?(check, value) end,
+            &retry_inside?/1,
+            fn start, len -> {start, len, type} end
+          )
+        else
+          for [{start, len}] <- Regex.scan(regex, text, return: :index),
+              valid?(check, binary_part(text, start, len)),
+              do: {start, len, type}
+        end
       end)) ++ context_spans(text))
-    |> Enum.sort_by(fn {_s, _l, type} -> if type == :secret, do: 0, else: 1 end)
+    # A whole secret wins over an identifier shape inside it, but not over
+    # the patterns that name the whole line or address (SENSITIVE, EMAIL),
+    # which keep their earlier place.
+    |> Enum.sort_by(fn {_s, _l, type} ->
+      cond do
+        type == :secret -> 1
+        type == "ID" -> 2
+        true -> 0
+      end
+    end)
     |> Enum.reduce([], fn {start, len, _} = span, kept ->
       if Enum.any?(kept, fn {s, l, _} -> start < s + l and s < start + len end),
         do: kept,
         else: [span | kept]
     end)
     |> Enum.sort()
+  end
+
+  # Regex.scan/3 skips past a candidate that validation rejects, so a real
+  # plate right behind a look-alike ("KOD W0KOT") is never tried. Retry one
+  # grapheme after a rejected candidate instead, unless its first token is
+  # a real distinguishing prefix: then the whole candidate is one attempted
+  # plate ("W0 A1BCD") and nothing inside it is retried.
+  defp scan_validated(text, regex, valid?, retry?, to_span) do
+    scan_validated(text, regex, valid?, retry?, to_span, 0, byte_size(text), [])
+  end
+
+  defp scan_validated(_text, _regex, _valid?, _retry?, _to_span, offset, size, acc)
+       when offset >= size,
+       do: Enum.reverse(acc)
+
+  defp scan_validated(text, regex, valid?, retry?, to_span, offset, size, acc) do
+    remaining = binary_part(text, offset, size - offset)
+
+    case Regex.run(regex, remaining, return: :index) do
+      nil ->
+        Enum.reverse(acc)
+
+      [{rel_start, len} | _] ->
+        start = offset + rel_start
+        value = binary_part(text, start, len)
+
+        cond do
+          valid?.(value, start, len) ->
+            scan_validated(text, regex, valid?, retry?, to_span, start + len, size, [
+              to_span.(start, len) | acc
+            ])
+
+          retry?.(value) ->
+            {grapheme, _} =
+              String.next_grapheme(
+                binary_part(remaining, rel_start, byte_size(remaining) - rel_start)
+              )
+
+            scan_validated(
+              text,
+              regex,
+              valid?,
+              retry?,
+              to_span,
+              start + byte_size(grapheme),
+              size,
+              acc
+            )
+
+          true ->
+            scan_validated(text, regex, valid?, retry?, to_span, start + len, size, acc)
+        end
+    end
+  end
+
+  defp retry_inside?(value) do
+    value
+    |> String.split(~r/[\s-]/u, parts: 2)
+    |> hd()
+    |> Identifiers.plate_prefix?()
+    |> Kernel.!()
+  end
+
+  defp at_boundary?(_text, 0), do: true
+
+  defp at_boundary?(text, start) do
+    prefix = binary_part(text, 0, start)
+    {grapheme, _} = prefix |> String.reverse() |> String.next_grapheme()
+    not Regex.match?(~r/[\p{L}0-9_-]/u, grapheme)
   end
 
   defp valid?(nil, _value), do: true
@@ -136,32 +223,36 @@ defmodule AnonimizedMcp.Masking.Patterns do
 
   # Lower-case plates and VINs without a numeric tail are only masked next
   # to words that name them, so ordinary lower-case tokens stay readable.
-  @plate_context ~r/(?<![\p{L}0-9])(?:rej(?![\p{L}0-9])|tablic|pojazd)/iu
+  @plate_context ~r/(?<![\p{L}0-9])(?:rej(?![\p{L}0-9])|rejestr|tablic|pojazd)/iu
   @vin_context ~r/(?<![\p{L}0-9])(?:vin(?![\p{L}0-9])|nadwozi)/iu
+
+  @candidate ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:-| {1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:-| {1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:-| {1,2})?[A-Za-z][A-Za-z0-9]{2,4}|[A-Za-z0-9]{17})(?![\p{L}0-9_-])/u
 
   defp context_spans(text) do
     plates =
-      for [{start, len}] <-
-            Regex.scan(
-              ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:-| {1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:-| {1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:-| {1,2})?[A-Za-z][A-Za-z0-9]{2,4})(?![\p{L}0-9_-])/u,
-              text,
-              return: :index
-            ),
-          value = binary_part(text, start, len),
-          Identifiers.plate?(value),
-          near?(text, start, len, @plate_context),
-          do: {start, len, "ID"}
+      scan_validated(
+        text,
+        ~r/(?<![\p{L}0-9_-])(?:[A-Za-z]{3}(?:-| {1,2})?[A-Za-z0-9]{4,5}|[A-Za-z]{2}(?:-| {1,2})?\d[A-Za-z0-9]{4}|[A-Za-z]\d(?:-| {1,2})?[A-Za-z][A-Za-z0-9]{2,4})(?![\p{L}0-9_-])/u,
+        fn value, start, len ->
+          at_boundary?(text, start) and Identifiers.plate?(value) and
+            near?(text, start, len, @plate_context)
+        end,
+        &retry_inside?/1,
+        fn start, len -> {start, len, "ID"} end
+      )
 
     vins =
-      for [{start, len}] <-
-            Regex.scan(~r/(?<![\p{L}0-9_-])[A-Za-z0-9]{17}(?![\p{L}0-9_-])/u, text,
-              return: :index
-            ),
-          value = binary_part(text, start, len),
-          vin_shaped?(value),
-          (value == String.upcase(value) and Identifiers.vin?(value)) or
-            near?(text, start, len, @vin_context),
-          do: {start, len, "ID"}
+      scan_validated(
+        text,
+        ~r/(?<![\p{L}0-9_-])[A-Za-z0-9]{17}(?![\p{L}0-9_-])/u,
+        fn value, start, len ->
+          at_boundary?(text, start) and vin_shaped?(value) and
+            ((value == String.upcase(value) and Identifiers.vin?(value)) or
+               near?(text, start, len, @vin_context))
+        end,
+        fn _value -> false end,
+        fn start, len -> {start, len, "ID"} end
+      )
 
     plates ++ vins
   end
@@ -173,14 +264,35 @@ defmodule AnonimizedMcp.Masking.Patterns do
       Regex.match?(~r/[A-Z]/, upcased) and Regex.match?(~r/\d/, upcased)
   end
 
+  # The label may sit before the identifier or right after it, but a label
+  # that belongs to a neighbouring identifier does not count, and a match
+  # cut by the edge of the 32-character window is not a word boundary.
   @spec near?(String.t(), non_neg_integer(), non_neg_integer(), Regex.t()) :: boolean()
   defp near?(text, start, len, trigger) do
-    before = text |> binary_part(0, start) |> String.slice(-32..-1//1)
+    prefix = binary_part(text, 0, start)
+    before = String.slice(prefix, -32..-1//1)
+    before_truncated = String.length(prefix) > 32
 
-    after_text =
-      text |> binary_part(start + len, byte_size(text) - start - len) |> String.slice(0, 32)
+    rest = binary_part(text, start + len, byte_size(text) - start - len)
+    after_text = String.slice(rest, 0, 32)
+    after_truncated = String.length(rest) > 32
 
-    Regex.match?(trigger, before) or Regex.match?(trigger, after_text)
+    before_label?(before, trigger, before_truncated) or
+      after_label?(after_text, trigger, after_truncated)
+  end
+
+  defp before_label?(slice, trigger, truncated) do
+    Enum.any?(Regex.scan(trigger, slice, return: :index), fn [{s, l}] ->
+      not (truncated and s == 0) and
+        not Regex.match?(@candidate, binary_part(slice, s + l, byte_size(slice) - s - l))
+    end)
+  end
+
+  defp after_label?(slice, trigger, truncated) do
+    Enum.any?(Regex.scan(trigger, slice, return: :index), fn [{s, l}] ->
+      not (truncated and s + l == byte_size(slice)) and
+        not Regex.match?(@candidate, binary_part(slice, s + l, byte_size(slice) - s - l))
+    end)
   end
 
   # Migration versions and other timestamps (20241018120000) are 14 digits
