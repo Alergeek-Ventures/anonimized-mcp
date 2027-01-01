@@ -17,8 +17,10 @@ config :ash, policies: [show_policy_breakdowns?: true], disable_async?: true
 config :anonimized_mcp, AnonimizedMcp.Repo,
   username: "postgres",
   password: "postgres",
-  hostname: "localhost",
-  port: 5455,
+  # PGHOST/PGPORT let CI point at its service database; the defaults are
+  # the local compose database's address.
+  hostname: System.get_env("PGHOST", "localhost"),
+  port: String.to_integer(System.get_env("PGPORT", "5455")),
   database: "anonimized_mcp_test#{System.get_env("MIX_TEST_PARTITION")}",
   pool: Ecto.Adapters.SQL.Sandbox,
   pool_size: System.schedulers_online() * 2
