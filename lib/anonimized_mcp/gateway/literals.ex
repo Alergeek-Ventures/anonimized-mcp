@@ -52,9 +52,9 @@ defmodule AnonimizedMcp.Gateway.Literals do
     |> Regex.split(content, include_captures: true)
     |> Enum.reduce_while({:ok, "", []}, fn part, {:ok, acc, pairs} ->
       if Regex.match?(Aliases.pattern(), part) do
-        case Aliases.lookup(source, part) do
-          {:ok, %{canonical: value}} ->
-            {:cont, {:ok, acc <> value, [{value, part} | pairs]}}
+        case lookup_part(source, part) do
+          {:ok, prefix, value, alias} ->
+            {:cont, {:ok, acc <> prefix <> value, [{value, alias} | pairs]}}
 
           :error ->
             {:halt,
@@ -68,6 +68,28 @@ defmodule AnonimizedMcp.Gateway.Literals do
     |> case do
       {:ok, value, pairs} -> {:ok, value, Enum.reverse(pairs)}
       error -> error
+    end
+  end
+
+  # A literal `TAX_` right before an ID alias (`TAX_ID_..._kopia.pdf`)
+  # matches the pattern as a TAX_ID alias; when no such alias was
+  # issued but the ID suffix was, the `TAX_` stays literal text.
+  defp lookup_part(source, part) do
+    case Aliases.lookup(source, part) do
+      {:ok, %{canonical: value}} ->
+        {:ok, "", value, part}
+
+      :error ->
+        if String.starts_with?(part, "TAX_") do
+          suffix = binary_part(part, 4, byte_size(part) - 4)
+
+          case Aliases.lookup(source, suffix) do
+            {:ok, %{canonical: value}} -> {:ok, "TAX_", value, suffix}
+            :error -> :error
+          end
+        else
+          :error
+        end
     end
   end
 

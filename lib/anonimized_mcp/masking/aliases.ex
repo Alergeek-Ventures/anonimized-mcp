@@ -126,9 +126,18 @@ defmodule AnonimizedMcp.Masking.Aliases do
     end
   end
 
+  # Underscores count as token boundaries, so an alias inside a file
+  # name (`faktura_KSEF_abcdefgh_kopia.pdf`) is still recognised;
+  # letters and digits next to it keep it part of a larger token. The
+  # type part is one of the alias types this module's callers issue
+  # (Masking.Patterns, Masking.Ner, Masking): a free `[A-Z_]*` would
+  # swallow a preceding code (`FV_KSEF_...` as type `FV_KSEF`) and
+  # rescan every segment of a long upper-case run.
   @doc "Regex matching any alias token."
   @spec pattern() :: Regex.t()
-  def pattern, do: ~r/\b[A-Z][A-Z_]*_[a-z2-7]{8}\b/u
+  def pattern,
+    do:
+      ~r/(?<![\p{L}0-9])(?:TAX_ID|BIRTHDATE|SENSITIVE|COMPANY|ADDRESS|PROFILE|EMAIL|PHONE|REGON|PESEL|CARD|IBAN|NAME|KSEF|URL|ID|IP)_[a-z2-7]{8}(?![\p{L}0-9])/u
 
   defp key(source) do
     secret = Application.fetch_env!(:anonimized_mcp, AnonimizedMcpWeb.Endpoint)[:secret_key_base]
@@ -136,5 +145,15 @@ defmodule AnonimizedMcp.Masking.Aliases do
   end
 
   defp canonical("EMAIL", value), do: value |> String.trim() |> String.downcase()
+
+  # The same KSeF number in any letter case, and in the 35- or
+  # 36-character dash variant, is one value.
+  defp canonical("KSEF", value) do
+    value
+    |> String.trim()
+    |> String.upcase()
+    |> String.replace(~r/-([0-9A-F]{6})-([0-9A-F]{6})-/, "-\\1\\2-")
+  end
+
   defp canonical(_type, value), do: String.trim(value)
 end

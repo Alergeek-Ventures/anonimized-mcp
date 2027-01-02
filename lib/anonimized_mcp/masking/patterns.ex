@@ -3,11 +3,11 @@ defmodule AnonimizedMcp.Masking.Patterns do
   Finds personal data and credentials that have a fixed shape: e-mails,
   profile links, phone numbers, IBAN/NRB, payment cards, NIP and EU VAT
   numbers, PESEL, REGON, ID card and passport numbers, Polish vehicle
-  plates and VINs, IP addresses,
-  password hashes, JWTs and long random tokens; also street lines with a
-  `ul.`/`al.` prefix and lines naming health care. Digit-based identifiers only
-  count when their checksum holds, so amounts, dates and record numbers stay
-  readable.
+  plates and VINs, KSeF invoice numbers and collective identifiers, IP
+  addresses, password hashes, JWTs and long random tokens; also street lines with a
+  `ul.`/`al.` prefix and lines naming health care. Most digit-based
+  identifiers only count when their checksum holds, so amounts, dates and
+  record numbers stay readable; KSeF numbers deliberately do not check one.
   """
 
   alias AnonimizedMcp.Masking.Identifiers
@@ -45,6 +45,19 @@ defmodule AnonimizedMcp.Masking.Patterns do
     {"PESEL", ~r/(?<![\p{L}0-9])\d{11}(?![\p{L}0-9])/u, :pesel},
     # International numbers without '+', after PESEL: 48601234567, 0048601234567.
     {"PHONE", ~r/(?<![\p{L}0-9+])(?:00)?48\d{9}(?![\p{L}0-9])/u, nil},
+    # KSeF numbers (35 characters; the 36-character form with a dash in the
+    # middle of the hex part is the KSeF 1.0 compatibility variant) and
+    # collective identifiers (IZ + YYYYMM instead of a date), per the
+    # Ministry of Finance API documentation: a taxpayer prefix (a NIP, or
+    # the non-NIP prefixes the 1.0 pattern allows), a date, 12 hex
+    # characters and a 2-character CRC-8 tail. No checksum is validated:
+    # the shape alone is specific enough, and a mistyped copy must not
+    # slip through. Before TAX_ID, so the whole number wins over its NIP
+    # prefix. Boundaries are letters and digits only, as for the digit
+    # identifiers below, so the number counts in file names and URLs.
+    {"KSEF",
+     ~r/(?<![\p{L}0-9])(?:(?:\d{10}|M\d{9}|[A-Z]{3}\d{7})-\d{8}|\d{10}-IZ\d{6})-[0-9A-F]{6}-?[0-9A-F]{6}-[0-9A-F]{2}(?![\p{L}0-9])/iu,
+     nil},
     {"TAX_ID",
      ~r/(?<![\p{L}0-9])(?:PL)?(?:\d{10}|\d{3}-\d{3}-\d{2}-\d{2}|\d{3}-\d{2}-\d{2}-\d{3})(?![\p{L}0-9])/u,
      :nip},
@@ -97,55 +110,269 @@ defmodule AnonimizedMcp.Masking.Patterns do
   @doc "Returns non-overlapping spans in `text`, as byte offsets, ordered by position."
   @spec spans(String.t()) :: [span()]
   def spans(text) do
-    ((@patterns
-      |> Enum.flat_map(fn {type, regex, check} ->
-        if check == :plate do
-          candidate_spans(
-            text,
-            regex,
-            fn value, _, _ -> valid?(check, value) end,
-            &retry_inside?/1
-          )
-          |> Enum.map(fn {start, len} -> {start, len, type} end)
-        else
-          for [{start, len}] <- Regex.scan(regex, text, return: :index),
-              valid?(check, binary_part(text, start, len)),
-              do: {start, len, type}
-        end
-      end)) ++ context_spans(text))
-    # A whole secret wins over an identifier shape inside it, but not over
-    # the patterns that name the whole line or address (SENSITIVE, EMAIL),
-    # which keep their earlier place.
+    all_spans(text)
+    |> drop_labelled_secret(text)
     |> remove_overlaps()
   end
 
+  defp all_spans(text) do
+    (@patterns
+     |> Enum.flat_map(fn {type, regex, check} ->
+       if check == :plate do
+         candidate_spans(
+           text,
+           regex,
+           fn value, _, _ -> valid?(check, value) end,
+           &retry_inside?/1
+         )
+         |> Enum.map(fn {start, len} -> {start, len, type} end)
+       else
+         for [{start, len}] <- Regex.scan(regex, text, return: :index),
+             valid?(check, binary_part(text, start, len)),
+             do: {start, len, type}
+       end
+     end)) ++ context_spans(text)
+  end
+
+  # A secret span that only glues a plain label to a KSeF number
+  # (`?ksef=...`, `faktura_...` at the end of a string) is not credential
+  # material: the label alone is no secret, only the number's own
+  # capitals and digits complete the random-token shape. Drop such a
+  # secret so the number keeps its KSEF alias, unless the part outside
+  # the numbers is itself credential-shaped -- 24 or more characters
+  # with letters and digits, like the random prefix of a token, a long
+  # hex run or a password hash -- in which case the whole token stays a
+  # secret (see the priority tiers below). A short label fails that
+  # length on its own. gb_trees keep this at n log n.
+  defp drop_labelled_secret(spans, text) do
+    secrets = for {s, l, :secret} <- spans, do: {s, l}
+    ksefs = for {s, l, "KSEF"} <- spans, do: {s, l}
+
+    if secrets == [] or ksefs == [] do
+      spans
+    else
+      by_start = :gb_trees.from_list(ksefs)
+
+      labelled =
+        for {ss, sl} <- secrets,
+            labelled_secret?(by_start, text, ss, sl),
+            into: MapSet.new(),
+            do: {ss, sl}
+
+      Enum.reject(spans, fn {s, l, type} ->
+        type == :secret and MapSet.member?(labelled, {s, l})
+      end)
+    end
+  end
+
+  defp labelled_secret?(by_start, text, ss, sl) do
+    case contained_ksefs(:gb_trees.iterator_from(ss, by_start), ss + sl, []) do
+      [] ->
+        false
+
+      ksefs ->
+        outside =
+          ksefs
+          |> Enum.reduce({ss, []}, fn {ks, kl}, {cursor, parts} ->
+            {ks + kl, [binary_part(text, cursor, ks - cursor) | parts]}
+          end)
+          |> then(fn {cursor, parts} ->
+            [binary_part(text, cursor, ss + sl - cursor) | parts]
+          end)
+          |> Enum.reverse()
+          |> IO.iodata_to_binary()
+
+        not credential_material?(outside)
+    end
+  end
+
+  defp contained_ksefs(iter, finish, acc) do
+    case :gb_trees.next(iter) do
+      {ks, kl, next} when ks + kl <= finish ->
+        contained_ksefs(next, finish, [{ks, kl} | acc])
+
+      _other ->
+        Enum.reverse(acc)
+    end
+  end
+
+  # The part of a secret span outside its KSeF numbers is credential
+  # material when it could stand as secret matter on its own: at least
+  # the random-token minimum length, with letters and digits. Shorter
+  # parts are labels (`?ksefNumber1=`, `faktura_`), whatever their case
+  # mix; a long lowercase hex run or hash body counts here too.
+  defp credential_material?(outside) do
+    byte_size(outside) >= 24 and
+      String.match?(outside, ~r/\d/) and
+      String.match?(outside, ~r/\p{L}/u)
+  end
+
+  # Priority tiers, lowest wins: patterns that name the whole line or
+  # address (0) beat a whole secret (1), which beats a KSeF number (2),
+  # which beats the other identifier shapes (3, including the TAX_ID and
+  # PHONE spans inside a number), which beat ID shapes (4). A secret
+  # therefore masks a token whole instead of leaving its random prefix
+  # readable next to an identifier alias, and a KSeF number masks whole
+  # instead of leaving its tail readable next to a TAX_ID alias.
   @doc false
-  @spec priority(String.t() | :secret) :: 0 | 1 | 2
+  @spec priority(String.t() | :secret) :: 0 | 1 | 2 | 3 | 4
   def priority(:secret), do: 1
-  def priority("ID"), do: 2
-  def priority(_type), do: 0
+  def priority("KSEF"), do: 2
+  def priority("ID"), do: 4
+  def priority(type) when type in ["SENSITIVE", "EMAIL", "ADDRESS", "PROFILE"], do: 0
+  def priority(_type), do: 3
+  # Overlapping spans are resolved in one sweep sorted by start:
+  # spans chained by overlaps form a group, each group is settled on
+  # its own, and the groups are already in start order. Priority
+  # selection (below) runs per group first: highest priority wins,
+  # ties by original order. A span dropped there may stick out past
+  # the kept ones (a card number glued to a random token, an IBAN
+  # borrowing a KSeF number's NIP digits); when the sticking-out span
+  # is a secret or a KSeF number, or overlaps a kept secret or KSeF
+  # number, neither side may stay readable, so the whole group
+  # merges into the union of its ranges, typed by the
+  # highest-priority participant. Groups whose dropped spans are all
+  # covered by the kept ones, or stick out without a secret or KSeF
+  # number taking part, keep the priority result unchanged.
+  @spec remove_overlaps([span()]) :: [span()]
+  def remove_overlaps(spans) do
+    spans
+    |> Enum.with_index()
+    |> Enum.sort_by(fn {{start, _len, _type}, seq} -> {start, seq} end)
+    |> overlap_groups()
+    |> Enum.flat_map(&resolve_group/1)
+    |> Enum.map(fn {{start, len, type}, _seq} -> {start, len, type} end)
+  end
+
+  # Groups of spans chained by overlaps, in start order: a span joins
+  # the open group while it starts before the group's furthest end.
+  defp overlap_groups(indexed) do
+    indexed
+    |> Enum.reduce({[], [], 0}, fn {{start, len, _type}, _seq} = span, {done, group, finish} ->
+      if group != [] and start < finish do
+        {done, [span | group], max(finish, start + len)}
+      else
+        done = if group == [], do: done, else: [Enum.reverse(group) | done]
+        {done, [span], start + len}
+      end
+    end)
+    |> then(fn {done, group, _finish} ->
+      done = if group == [], do: done, else: [Enum.reverse(group) | done]
+      Enum.reverse(done)
+    end)
+  end
+
+  defp resolve_group(group) do
+    {kept, _tree, _by_neg_start} = select_indexed(group)
+
+    if merge_needed?(group, kept) do
+      [union_span(group)]
+    else
+      kept
+    end
+  end
+
+  # True when some dropped span sticks out past the kept ranges and a
+  # secret or a KSeF number takes part in that overlap. Kept ranges
+  # are merged into gap-free runs; a dropped span is covered when one
+  # run holds it whole. Both dropped spans and runs are in start
+  # order, so one pass with two advancing pointers decides it.
+  defp merge_needed?(group, kept) do
+    kept_seqs = MapSet.new(kept, fn {_span, seq} -> seq end)
+
+    dropped =
+      Enum.reject(group, fn {_span, seq} -> MapSet.member?(kept_seqs, seq) end)
+
+    secret_kept =
+      Enum.filter(kept, fn {{_s, _l, type}, _seq} -> type in [:secret, "KSEF"] end)
+
+    merge_needed?(dropped, kept_runs(kept), kept_runs(secret_kept))
+  end
+
+  defp merge_needed?([], _runs, _secret_runs), do: false
+
+  defp merge_needed?([{{start, len, type}, _seq} | rest], runs, secret_runs) do
+    finish = start + len
+    runs = Enum.drop_while(runs, fn {_run_start, run_finish} -> run_finish <= start end)
+
+    secret_runs =
+      Enum.drop_while(secret_runs, fn {_run_start, run_finish} -> run_finish <= start end)
+
+    covered =
+      case runs do
+        [{run_start, run_finish} | _] -> run_start <= start and finish <= run_finish
+        [] -> false
+      end
+
+    cond do
+      covered ->
+        merge_needed?(rest, runs, secret_runs)
+
+      type in [:secret, "KSEF"] ->
+        true
+
+      match?([{run_start, _run_finish} | _] when run_start < finish, secret_runs) ->
+        true
+
+      true ->
+        merge_needed?(rest, runs, secret_runs)
+    end
+  end
+
+  # Kept spans (pairwise disjoint, in start order) as maximal ranges
+  # without gaps between them.
+  defp kept_runs(kept) do
+    kept
+    |> Enum.map(fn {{start, len, _type}, _seq} -> {start, start + len} end)
+    |> Enum.reduce([], fn
+      {start, finish}, [{run_start, run_finish} | rest] when start <= run_finish ->
+        [{run_start, max(run_finish, finish)} | rest]
+
+      {start, finish}, runs ->
+        [{start, finish} | runs]
+    end)
+    |> Enum.reverse()
+  end
 
   # Highest priority wins, ties by original order; overlapping spans are
   # dropped. Processing in priority order and keeping the kept spans in a
   # gb_tree keyed by start costs n log n: a span can only overlap the
   # kept neighbours around its own start.
-  @spec remove_overlaps([span()]) :: [span()]
-  def remove_overlaps(spans) do
-    spans
-    |> Enum.with_index()
-    |> Enum.sort_by(fn {{_s, _l, type}, seq} -> {priority(type), seq} end)
-    |> Enum.reduce({:gb_trees.empty(), :gb_trees.empty()}, fn {{start, len, type}, _seq},
-                                                              {tree, by_end} ->
-      if overlaps?(tree, by_end, start, start + len) do
-        {tree, by_end}
-      else
-        {:gb_trees.insert(start, {len, type}, tree),
-         :gb_trees.insert(-start, {len, type}, by_end)}
-      end
-    end)
-    |> elem(0)
-    |> :gb_trees.to_list()
-    |> Enum.map(fn {start, {len, type}} -> {start, len, type} end)
+  defp select_indexed(indexed) do
+    {tree, by_neg_start} =
+      indexed
+      |> Enum.sort_by(fn {{_s, _l, type}, seq} -> {priority(type), seq} end)
+      |> Enum.reduce({:gb_trees.empty(), :gb_trees.empty()}, fn {{start, len, type}, seq},
+                                                                {tree, by_neg_start} ->
+        if overlaps?(tree, by_neg_start, start, start + len) do
+          {tree, by_neg_start}
+        else
+          {:gb_trees.insert(start, {len, type, seq}, tree),
+           :gb_trees.insert(-start, {len, type, seq}, by_neg_start)}
+        end
+      end)
+
+    kept =
+      tree
+      |> :gb_trees.to_list()
+      |> Enum.map(fn {start, {len, type, seq}} -> {{start, len, type}, seq} end)
+
+    {kept, tree, by_neg_start}
+  end
+
+  defp union_span(participants) do
+    start = participants |> Enum.map(fn {{s, _l, _t}, _seq} -> s end) |> Enum.min()
+
+    finish =
+      participants
+      |> Enum.map(fn {{s, l, _t}, _seq} -> s + l end)
+      |> Enum.max()
+
+    {{_s, _l, type}, _seq} =
+      Enum.min_by(participants, fn {{_s, _l, t}, seq} -> {priority(t), seq} end)
+
+    seq = participants |> Enum.map(fn {_span, seq} -> seq end) |> Enum.min()
+    {{start, finish - start, type}, seq}
   end
 
   # `by_end` is the same kept set keyed by negated start, so the kept span
@@ -159,7 +386,7 @@ defmodule AnonimizedMcp.Masking.Patterns do
 
     predecessor? =
       case :gb_trees.next(:gb_trees.iterator_from(-start + 1, by_neg_start)) do
-        {neg_key, {len, _type}, _iter} when -neg_key + len > start -> true
+        {neg_key, {len, _type, _seq}, _iter} when -neg_key + len > start -> true
         _other -> false
       end
 

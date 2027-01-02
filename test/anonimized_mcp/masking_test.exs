@@ -104,6 +104,65 @@ defmodule AnonimizedMcp.MaskingTest do
     assert masked =~ ~r/^TAX_ID_[a-z2-7]{8} $/
   end
 
+  test "masks KSeF numbers inside JSON job errors, with the plain-text alias" do
+    # Invented number: sequential NIP, date, hex part and a wrong CRC-8 tail.
+    ksef = "1234567802-20260115-A1B2C3D4E5F6-AB"
+    ksef36_lower = "1234567802-20260115-a1b2c3-d4e5f6-ab"
+
+    error =
+      "** (RuntimeError) rejected invoice documents: #{ksef} " <>
+        "for NIP 1234567802, jan@example.com"
+
+    [[plain, errors, other]] =
+      mask(
+        ["note", "errors", "copy"],
+        [
+          [ksef, [%{"message" => error, "attempt" => 2}], ksef36_lower]
+        ],
+        [@text, @json, @text]
+      )
+
+    assert plain =~ ~r/^KSEF_[a-z2-7]{8}$/
+    # The 36-character lower-case form is the same number.
+    assert other == plain
+
+    assert [%{"message" => masked, "attempt" => 2}] = errors
+    assert masked =~ "rejected invoice documents: #{plain} for NIP "
+    assert masked =~ ~r/TAX_ID_[a-z2-7]{8}, EMAIL_[a-z2-7]{8}/
+    refute String.contains?(masked, ksef)
+    refute String.contains?(masked, "1234567802-2026")
+    refute String.contains?(masked, "A1B2C3D4E5F6")
+  end
+
+  test "masks KSeF numbers in account-named columns with the same alias" do
+    ksef = "1234567802-20260115-A1B2C3D4E5F6-AB"
+
+    [[plain, account]] =
+      mask(["note", "rachunek"], [[ksef, "invoice #{ksef} copy"]])
+
+    assert plain =~ ~r/^KSEF_[a-z2-7]{8}$/
+    assert account == "invoice #{plain} copy"
+  end
+
+  test "keeps a KSeF alias in an account-column file name" do
+    ksef = "1234567802-20260115-a1b2c3d4e5f6-ab"
+
+    [[plain, account]] =
+      mask(["note", "rachunek"], [[ksef, "faktura_2026_" <> ksef]])
+
+    assert account == "faktura_2026_" <> plain
+  end
+
+  test "masks a bad-checksum account number next to a KSeF number in an account column" do
+    ksef = "1234567802-20260115-A1B2C3D4E5F6-AB"
+
+    [[plain, account]] =
+      mask(["note", "rachunek"], [[ksef, "98765432101234567890123456 #{ksef}"]])
+
+    assert account =~ ~r/^IBAN_[a-z2-7]{8} /
+    assert String.ends_with?(account, " " <> plain)
+  end
+
   test "withholds credentials by column name, JSON key and shape" do
     [[password, args, error]] =
       mask(
@@ -866,10 +925,23 @@ defmodule AnonimizedMcp.MaskingTest do
     assert raw =~ @alias
   end
 
+  test "a TAX_ literal before an ID alias still resolves" do
+    alias = Aliases.alias_for("test", "ID", "XYZ")
+    query = "SELECT 'TAX_" <> alias <> "_kopia.pdf'"
+
+    assert {:ok, "SELECT $1", ["TAX_XYZ_kopia.pdf"], _pairs} =
+             AnonimizedMcp.Gateway.Literals.substitute(query, "test")
+  end
+
   test "an alias token after a Unicode letter is not an alias" do
     assert Regex.match?(Aliases.pattern(), "NAME_abcdefgh")
     assert Regex.match?(Aliases.pattern(), "see NAME_abcdefgh.")
+    # Underscores are boundaries: an alias in a file name still counts.
+    assert Regex.match?(Aliases.pattern(), "faktura_NAME_abcdefgh_kopia.pdf")
+    # A preceding code is not part of the alias type.
+    assert Regex.run(Aliases.pattern(), "FV_KSEF_abcdefgh_kopia.pdf") == ["KSEF_abcdefgh"]
     refute Regex.match?(Aliases.pattern(), "ŁNAME_abcdefgh")
+    refute Regex.match?(Aliases.pattern(), "xNAME_abcdefgh")
   end
 
   test "trims padding before the secret limit in name cells" do
