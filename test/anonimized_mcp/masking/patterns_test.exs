@@ -289,4 +289,199 @@ defmodule AnonimizedMcp.Masking.PatternsTest do
     assert [] = Patterns.spans("rejestracyjny123 kr54321")
     assert [] = Patterns.spans("rej.\rkr54321")
   end
+
+  test "masks KSeF numbers whole, without requiring checksums" do
+    # Invented numbers: a sequential NIP whose checksum happens to hold
+    # (1234567802), a sequential one whose checksum fails (1234567890),
+    # the placeholder NIP from the Ministry's example (1111111111) and a
+    # CRC-8 tail that does not check out, in both dash variants.
+    for text <- [
+          "1234567802-20260115-A1B2C3D4E5F6-AB",
+          "1234567802-20260115-A1B2C3-D4E5F6-AB",
+          "1234567802-20260115-a1b2c3d4e5f6-ab",
+          "1111111111-20260115-A1B2C3D4E5F6-AB",
+          "1234567890-20260115-A1B2C3D4E5F6-AB",
+          "M123456789-20260115-A1B2C3D4E5F6-AB",
+          "XYZ1234567-20260115-A1B2C3D4E5F6-AB",
+          "1234567802-IZ202601-A1B2C3D4E5F6-AB"
+        ] do
+      assert [{0, len, "KSEF"}] = Patterns.spans(text), text
+      assert len == byte_size(text), text
+    end
+  end
+
+  test "masks KSeF numbers in text, URLs and file names, whole" do
+    ksef = "1234567802-20260115-A1B2C3D4E5F6-AB"
+
+    for text <- [
+          "error for invoice #{ksef} today",
+          "\"#{ksef}\"",
+          "\\\"#{ksef}\\\"",
+          "https://example.com/invoices/#{ksef}/pdf",
+          "faktura_#{ksef}_kopia.pdf",
+          "faktura_#{ksef}",
+          "?ksef=#{ksef}",
+          "?ksefNumber1=#{ksef}",
+          "FV_2026_#{ksef}_kopia",
+          "#{ksef}.xml",
+          "plik-#{ksef}-korekta.xml",
+          "_#{ksef}_"
+        ] do
+      assert [{start, len, "KSEF"}] = Patterns.spans(text), text
+      assert binary_part(text, start, len) == ksef, text
+    end
+
+    # Inside a longer random token the whole token stays a secret, so
+    # its random prefix is not left readable next to the alias.
+    sample = "aBcDeFgHiJkLmNoPqRsTuVwX1234_" <> "1234567802-20260115-A1B2C3D4E5F6-AB"
+    assert [{0, len, :secret}] = Patterns.spans(sample)
+    assert len == byte_size(sample)
+
+    # A secret candidate that loses to an e-mail at its tail must not
+    # take the KSeF number with it.
+    text = "ksef=#{ksef}=jan@example.com"
+
+    assert Enum.any?(Patterns.spans(text), fn {s, l, type} ->
+             type == "KSEF" and binary_part(text, s, l) == ksef
+           end)
+
+    # A bcrypt-shaped secret containing the number stays a secret whole.
+    sample = "$2b$12$prefix:aBcDeFgHiJkLmNoPqRsTuVwX1234:" <> ksef
+    n = byte_size(sample)
+    assert [{0, ^n, :secret}] = Patterns.spans(sample)
+
+    # An IBAN-shaped prefix that borrows the number's NIP digits
+    # overlaps the number partially: the union is masked whole, typed
+    # KSEF, so neither side stays readable.
+    iban_ksef = "DE62 3704 0044 " <> ksef
+    assert [{0, len, "KSEF"}] = Patterns.spans(iban_ksef)
+    assert len == byte_size(iban_ksef)
+
+    other = "1234567802-20260115-A1B2C3-D4E5F6-AB"
+    text = "#{ksef}, a potem #{other}"
+    spans = Patterns.spans(text)
+    assert length(spans) == 2
+    assert Enum.all?(spans, fn {_, _, type} -> type == "KSEF" end)
+    assert binary_part(text, elem(Enum.at(spans, 1), 0), elem(Enum.at(spans, 1), 1)) == other
+    # Two numbers in one token: both keep their KSEF span.
+    text = "faktura_#{ksef}_#{ksef}"
+    spans = Patterns.spans(text)
+    assert length(spans) == 2
+    assert Enum.all?(spans, fn {_, _, type} -> type == "KSEF" end)
+
+    # A password hash in front of a number is credential material on
+    # its own, so the whole hash stays a secret even without capitals.
+    hash = "$2b$12$" <> String.duplicate("a", 53) <> ":" <> ksef
+    n = byte_size(hash)
+    assert [{0, ^n, :secret}] = Patterns.spans(hash)
+
+    # A long hex run in front of a number is material too, not a label.
+    hex = "token=01deadbeef01deadbeef01deadbeef01_" <> ksef
+    n = byte_size(hex)
+    assert [{0, ^n, :secret}] = Patterns.spans(hex)
+
+    # A card number glued to a random token overlaps it partially: the
+    # union stays a secret, so no card digits survive next to it.
+    glued = "4111 1111 1111 1111-aBcDeFgHiJkLmNoPqRsTuVwX1234"
+    n = byte_size(glued)
+    assert [{0, ^n, :secret}] = Patterns.spans(glued)
+
+    # A random token glued to an e-mail at its tail: the union masks
+    # the token's random prefix as well, not only the address.
+    glued = "aBcDeFgHiJkLmNoPqRsTuVwX1234_#{ksef}=jan@example.com"
+    n = byte_size(glued)
+    assert [{0, ^n, "EMAIL"}] = Patterns.spans(glued)
+  end
+
+  test "remove_overlaps merges many overlapping pairs and a chain in linear time" do
+    pairs = fn m ->
+      Enum.flat_map(0..(m - 1), fn i -> [{i * 100, 50, "IBAN"}, {i * 100 + 30, 40, :secret}] end)
+    end
+
+    assert [{0, 70, :secret}, {100, 70, :secret}] = Patterns.remove_overlaps(pairs.(2))
+
+    # Warm up, then time each size once: merging m disjoint pairs must
+    # stay linear in m, not quadratic in the number of merges.
+    _ = Patterns.remove_overlaps(pairs.(50))
+
+    # Median of five runs per size, so one scheduler hiccup cannot
+    # fail a correct implementation.
+    medians =
+      for m <- [250, 1000, 4000] do
+        {_us, result} =
+          :timer.tc(fn -> Patterns.remove_overlaps(pairs.(m)) end)
+
+        assert length(result) == m
+        assert {m * 100 - 100, 70, :secret} == List.last(result)
+
+        times =
+          for _ <- 1..5, do: elem(:timer.tc(fn -> Patterns.remove_overlaps(pairs.(m)) end), 0)
+
+        {m, times |> Enum.sort() |> Enum.at(2)}
+      end
+
+    [{250, t250}, {1000, _t1000}, {4000, t4000}] = medians
+    assert t4000 < 1_000_000
+    assert t4000 < t250 * 80
+
+    # A chain where each span overlaps the next merges into one union.
+    chain =
+      Enum.map(0..999, fn i ->
+        {i * 30, 40, if(rem(i, 2) == 0, do: "IBAN", else: :secret)}
+      end)
+
+    {us, result} = :timer.tc(fn -> Patterns.remove_overlaps(chain) end)
+    len = 999 * 30 + 40
+    assert [{0, ^len, :secret}] = result
+    assert us < 1_000_000
+  end
+
+  test "a secret or KSeF number fully covered by kept spans does not merge its group" do
+    # The bcrypt-shaped span is covered by the PROFILE span and the
+    # JWT span together, so both keep their own masking instead of
+    # being folded into one PROFILE alias.
+    text = "https://github.com/$2b$12$abc/eyJabc.def.ghi"
+
+    assert [{0, plen, "PROFILE"}, {pstart, slen, :secret}] = Patterns.spans(text)
+    assert pstart == plen
+    assert pstart + slen == byte_size(text)
+
+    # A KSeF number inside the second of two e-mail addresses does
+    # not fuse the two addresses into one alias.
+    text =
+      "https://github.com/jan@example.com,1234567802-20260115-A1B2C3D4E5F6-AB@example.com"
+
+    assert [{_, _, "EMAIL"}, {_, _, "EMAIL"}] = Patterns.spans(text)
+  end
+
+  test "KSeF look-alikes and similar identifiers stay readable" do
+    # Truncated checksum, a 13-character technical part, a short prefix and
+    # a letter glued to the number are not masked whole. The M prefix
+    # keeps the digit segment out of the phone and TAX_ID patterns, so
+    # only the KSeF shape is on trial here.
+    assert [] = Patterns.spans("M123456789-20260115-A1B2C3D4E5F6-A")
+    assert [] = Patterns.spans("M123456789-20260115-A1B2C3D4E5F67-AB")
+    assert [] = Patterns.spans("M12345678-20260115-A1B2C3D4E5F6-AB")
+    # Glued to a letter it is no KSeF span (the whole token may still
+    # fall under the random-token secret pattern).
+    refute Enum.any?(Patterns.spans("xM123456789-20260115-A1B2C3D4E5F6-AB"), fn {_, _, type} ->
+             type == "KSEF"
+           end)
+
+    # A UUID, a SHA-256 hash, a timestamp and a KSeF session reference
+    # number (which carries no NIP) are not KSeF invoice numbers.
+    assert [] = Patterns.spans("1b4e28ba-2fa1-11d2-883f-0016d3cca427")
+    assert [] = Patterns.spans("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert [] = Patterns.spans("2026-01-15T09:12:44Z")
+    assert [] = Patterns.spans("20251021-SO-2052F4C000-3348176F2C-53")
+  end
+
+  test "long text with KSeF near misses stays unmatched, a real number at the end is found" do
+    filler = String.duplicate("M123456789-20260115-A1B2C3D4E5F6-A x1234567890-2026\n", 12_000)
+    assert [] = Patterns.spans(filler)
+    ksef = "1234567802-20260115-A1B2C3D4E5F6-AB"
+    assert [{at, len, "KSEF"}] = Patterns.spans(filler <> ksef)
+    assert at == byte_size(filler)
+    assert len == byte_size(ksef)
+  end
 end

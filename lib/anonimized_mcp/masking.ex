@@ -392,12 +392,52 @@ defmodule AnonimizedMcp.Masking do
     if :birthdate in rules, do: birth_text(source, text), else: {:text, text}
   end
 
+  # In an account column any long digit run is an account number, except
+  # a run that overlaps a KSeF number: that number is left whole for the
+  # usual detection, which aliases it as KSEF (rewriting it here first
+  # would let the alias glue itself to the surrounding text).
   defp account_text(source, text) do
-    Regex.replace(@account_number, text, fn found ->
-      if found |> String.replace(~r/\D/, "") |> byte_size() >= 10,
-        do: Aliases.alias_for(source, "IBAN", found),
-        else: found
+    ksefs =
+      for {s, l, "KSEF"} <- Patterns.spans(text), do: {s, l}
+
+    text
+    |> account_matches(ksefs)
+    |> Enum.sort(:desc)
+    |> Enum.reduce(text, fn {start, len, found}, acc ->
+      binary_part(acc, 0, start) <>
+        Aliases.alias_for(source, "IBAN", found) <>
+        binary_part(acc, start + len, byte_size(acc) - start - len)
     end)
+  end
+
+  # Scan the stretches between KSeF numbers: a digit run next to a
+  # number is still an account number, and the segments keep this
+  # linear in the number of KSeF numbers instead of rescanning them
+  # for every match.
+  defp account_matches(text, ksefs) do
+    text
+    |> account_segments(ksefs)
+    |> Enum.flat_map(fn {offset, segment} ->
+      for [{start, len}] <- Regex.scan(@account_number, segment, return: :index),
+          found = binary_part(segment, start, len),
+          found |> String.replace(~r/\D/, "") |> byte_size() >= 10,
+          do: {offset + start, len, found}
+    end)
+  end
+
+  defp account_segments(text, ksefs) do
+    {segments, pos} =
+      Enum.reduce(ksefs, {[], 0}, fn {ks, kl}, {segments, pos} ->
+        segment = if ks > pos, do: [{pos, binary_part(text, pos, ks - pos)}], else: []
+        {segment ++ segments, ks + kl}
+      end)
+
+    tail =
+      if byte_size(text) > pos,
+        do: [{pos, binary_part(text, pos, byte_size(text) - pos)}],
+        else: []
+
+    Enum.reverse(tail ++ segments)
   end
 
   defp alias_all(source, text, regex, type),

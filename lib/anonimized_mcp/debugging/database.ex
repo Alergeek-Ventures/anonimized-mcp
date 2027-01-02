@@ -113,14 +113,15 @@ defmodule AnonimizedMcp.Debugging.Database do
       - a first name or surname, also declined ("z Tomkiem Nowakiem", "dla Anny Kowalskiej"), \
       in capitals, inside a sentence, a transfer title, an e-mail subject or a file name;
       - an e-mail address, phone number, street address, PESEL, ID card or passport number, \
-      bank account number or date of birth;
+      bank account number, taxpayer number (NIP), KSeF invoice number or collective \
+      identifier or date of birth;
       - a profile link that names a person (GitHub, LinkedIn, Slack, social media);
       - a password, token, API key or similar credential;
       - a company name that contains a person's name, such as a sole trader's business.
 
       Do not report: aliases and the text around them, countries and cities on their own, \
       company names without a person's name, ids and UUIDs, numbers, amounts, dates and \
-      timestamps, invoice and KSeF numbers, states, queue and worker names, error messages \
+      timestamps, other invoice numbers, states, queue and worker names, error messages \
       without personal data, file paths, URLs of services, and reference data such as PostGIS \
       tables.
 
